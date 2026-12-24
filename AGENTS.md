@@ -19,10 +19,9 @@
   listing.
 - `src/store/index.ts` — host-facing facade of the checkpoint store; host code
   imports the store only through this module.
-- `src/store/contract.ts`, `src/store/rust.ts` — public store types/errors and
-  the JS shell that loads the Rust Node-API core.
-- `native/store/` — Rust checkpoint store core: durable format, filesystem
-  primitives, lifecycle/GC/sweep.
+- `src/store/contract.ts`, `src/store/store.ts` — public store types/errors and
+  the pure-TS checkpoint store engine (lifecycle/GC/sweep); `manifest.ts` (v4
+  codec) and `fs.ts` (fs primitives) alongside.
 - `src/snapshot-cleanup.ts` — cleanup policy and auto-sweep.
 - `src/client/` — client plugin: `/rewind` and `/undo` commands, ↶ button, mode
   popover, hidden-span computation.
@@ -37,8 +36,10 @@
   `CONTRIBUTING.md`.
 - Code comments are English; commits use conventional commits with English
   subjects (`feat`/`fix`/`docs`/`test`/`chore`/...).
-- One logical change per commit: finish it, run `npm run check`, then commit and
-  push before starting the next change.
+- One logical change per commit: finish it and run `npm run check` before
+  starting the next change. **Never run `git commit` or `git push` without the
+  user's explicit permission** — leave changes in the working tree until told
+  otherwise.
 - DSH compatibility is iteration-driven: `main` adapts only to the latest DSH
   line; cross-version compatibility is not kept (see `docs/release/release.md`).
 

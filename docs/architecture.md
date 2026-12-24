@@ -24,10 +24,9 @@ src/marker.ts           rewind-marker content + source constants
 src/rewind.ts           pure planning: target resolution, surface range, candidate listing
 src/store/index.ts      checkpoint store facade (the host imports only this)
 src/store/contract.ts   public store types, warning codes and errors
-src/store/rust.ts       JS shell for the Rust core: target loader + error mapping
-native/store/src/       Rust Node-API core: format.rs (naming/codecs),
-                        fs.rs (disk primitives), store.rs (lifecycle/GC/sweep),
-                        lib.rs (Node-API boundary)
+src/store/store.ts      pure-TS checkpoint store engine (lifecycle, GC, sweep)
+src/store/manifest.ts   v4 manifest/meta codec + structural validation
+src/store/fs.ts         filesystem primitives (pins, copies, hashing)
 src/snapshot-cleanup.ts cleanup policy + auto-sweep
 src/store-warnings.ts  host rendering of store warning codes
 src/client/index.ts     client entry: /rewind + /undo commands, mounts, locale, teardown
@@ -56,8 +55,7 @@ src/client/locales.ts   per-language copy registry (LocaleNamespaceMap)
 src/client/styles.ts    injected styles (dsh design tokens)
 src/client/build-info.ts  client build identity (__DSH_REWIND_VERSION__ / __DSH_REWIND_BUILD__)
 src/client/log.ts       client logger (namespaced, dsh-rewind.debug-gated)
-scripts/build.mjs       esbuild host/client + declarations; stages lib/native/
-scripts/build-native.mjs  cargo build of the current platform into native/prebuilds/
+scripts/build.mjs       esbuild host/client + declarations
 scripts/verify-ci-platforms.mjs  verify the CI platform matrix matches platforms.json
 scripts/verify-host.mjs end-to-end host verification (checkpoint pipeline + restore)
 scripts/session-decode.mjs / session-encode.mjs  `.jsonl.zstd` codec (test fixtures)
@@ -78,9 +76,9 @@ Two dependency rules keep the design testable:
    is unit-testable without a host.
 2. **The store is host-independent** — the host reaches it only through
    `src/store/index.ts` and hands in the root, session facts and limits as plain
-   arguments. The facade loads a Rust Node-API core under `native/store/` that
-   depends on neither DSH nor cordis; `tests/store-boundary.test.ts` enforces
-   this boundary. The command/type contract is in
+   arguments. The store engine depends on neither DSH nor cordis — only Node
+   built-ins; `tests/store-boundary.test.ts` enforces this boundary. The
+   command/type contract is in
    [the store contract](contracts/store.md).
 
 ## Rewind pipeline

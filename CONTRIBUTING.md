@@ -15,22 +15,20 @@ first), and the docs live under `docs/` with an index in `docs/README.md`.
 ## Prerequisites
 
 - Node.js and npm (use a Node version supported by the target DSH release).
-- Rust stable with `rustfmt` and `clippy` for the native checkpoint store.
 
 ## Setup and commands
 
 ```sh
 npm install            # devDeps from the npm registry
-npm run build:native   # cargo: current platform addon into native/prebuilds/
-npm run build          # esbuild host/client + declarations, stages native addons into lib/
-npm run check          # full gate: Rust format/lint + typecheck + build + test + verify:host + pack check
+npm run build          # esbuild host/client + declarations
+npm run check          # full gate: typecheck + build + test + verify:host + pack check
 npm run typecheck      # tsc --noEmit (host / client / client-test)
-npm test               # vitest: unit + compatibility suites (needs built lib/native)
+npm test               # vitest: unit + compatibility suites
 npm run verify:host    # end-to-end host verification (full check suite)
 ```
 
-`prepack` verifies the native target set and runs the build, so `npm pack` /
-`npm publish` require the complete target set; installs never trigger a build.
+`prepack` runs the build, so `npm pack` / `npm publish` always ship a fresh
+`lib/`; installs never trigger a build.
 
 ## Before you open a PR
 
@@ -39,7 +37,7 @@ npm run verify:host    # end-to-end host verification (full check suite)
   (`feat` / `fix` / `docs` / `test` / `refactor` / `chore` / …). Code comments
   are written in English.
 - Keep `rewind.ts` pure and the store host-independent (`src/store/` facade and
-  `native/store/` core) — if a change needs I/O or harness types in the planning
+  engine) — if a change needs I/O or harness types in the planning
   layer, that is a design smell.
 
 ## Documentation rules
@@ -63,7 +61,7 @@ npm run verify:host    # end-to-end host verification (full check suite)
 ## Testing expectations
 
 - Pure planning (`rewind.ts`, `hidden.ts`) → unit tests in `tests/`.
-- Store behavior (`native/store/` through the facade) →
+- Store behavior (`src/store/` through the facade) →
   `tests/checkpoint-*.test.ts`, `tests/store-fixture.test.ts`,
   `tests/store-boundary.test.ts`, `tests/lifecycle-roundtrip.test.ts` and
   `scripts/verify-host.mjs`.
