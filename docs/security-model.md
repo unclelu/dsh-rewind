@@ -101,6 +101,16 @@ rendered transcript. The marker shape is specified in
   whose last component is not one regular file (a symlink, hard link,
   directory, FIFO or device) and report it. A link swapped in after the check
   is not re-checked.
+- **Session links are refused; capture-time swaps are an accepted residual
+  risk**: a session directory that is itself a symbolic link fails closed
+  (load warns `session-dir-link`; every operation on the session refuses)
+  instead of being followed out of the store root. Capture and hashing,
+  however, follow the path after an `lstat` check, so a symlink swapped in
+  between the check and the read could be captured as if it were the
+  tracked file. This is accepted because the swap requires write access to
+  the file's own directory — which already grants modifying that file —
+  and the restore side re-checks recorded locations and target safety
+  before writing.
 - **Recorded locations are re-checked**: each record this build writes pins
   where its directory resolved when the file was captured — or where a missing
   directory would resolve — and a restore refuses the path when it no longer

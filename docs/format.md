@@ -36,6 +36,9 @@ reads them (see [Old data](#old-data)).
   (and the empty result) fall back to `session` (`safeSessionId`) so a hostile
   id cannot traverse out of the root.
 - Every stored path is joined inside the session directory and nowhere else.
+  A session directory that is itself a symbolic link is refused outright
+  (see the load decision table): operations fail closed rather than
+  following the link out of the root.
 - Blob names are full SHA-256 hex digests (`[0-9a-f]{64}`), sharded by their
   first two hex digits under `blobs/`. Content is shared: identical bytes at
   any number of paths or checkpoints occupy exactly one blob file.
@@ -60,6 +63,7 @@ Load decision:
 | On disk | Result |
 | --- | --- |
 | no session directory | empty store; nothing to do |
+| session directory is a symbolic link | warn `session-dir-link`; refuse every operation on the session (nothing is read, written, discarded or restored — fail closed) |
 | no `meta.json`, but storage traces exist (`manifest.json`, `blobs/`, `staging/`, or the v3-era `checkpoints/` / `versions/`) | warn `meta-missing`; discard the new storage |
 | unreadable `meta.json` (an IO/permission error, not absence) | load fails; nothing is discarded |
 | corrupt or structurally invalid `meta.json` | warn `meta-corrupt`; discard the new storage |
@@ -131,7 +135,9 @@ Semantics:
   `null` rows so a delete-then-recreate never reuses an earlier version
   number. Unchanged content reuses the previous row's blob (refreshing only
   `mode` / `parent`); the stat fast path additionally trusts an unchanged
-  `(size, mtimeMs)` pair without re-hashing.
+  `(size, mtimeMs)` pair without re-hashing. A row whose blob slot is
+  missing or short is never treated as unchanged, so the next capture
+  reinstalls the missing bytes from the live file.
 - **`parent`** is the location pin: where `dirname(path)` resolved at capture,
   or where a missing directory would resolve (the nearest surviving ancestor's
   realpath plus the missing segments). This build writes it on every row. A row
@@ -168,7 +174,9 @@ Fields are validated as follows:
 
 Unknown JSON fields are ignored. A blob that is missing, not a regular file,
 or whose `stat().size` differs from `size` is a per-file failure at restore
-time — never a reason to write or delete.
+time — never a reason to write or delete — unless the live file already
+holds exactly the recorded bytes (hash match), which is a satisfied no-op:
+nothing needs restoring, so nothing is reported.
 
 ## Blob store
 
@@ -180,10 +188,12 @@ A blob holds the raw bytes of one file content, addressed by those bytes:
   `blobs/<first-2-hex>/<digest>`;
 - identical content — same path across checkpoints, or different paths —
   dedupes to the one file; a manifest row then only names the digest;
-- capture streams the source to `blobs/incoming-<pid>-<seq>.tmp` while hashing
+- capture streams the source to `blobs/incoming-<pid>-<instance-tag>-<seq>.tmp` while hashing
   and enforcing the per-file size cap; on completion the temp is discarded if
   the slot already exists, otherwise renamed into place. A blob is complete
-  before any manifest references it;
+  before any manifest references it. If a blob slot is later found missing
+  or short at capture time, the unchanged check fails and the live bytes
+  are re-copied, healing the slot at the next boundary;
 - a first-touch preimage is first copied to `staging/<token>` (so the capture
   can be discarded without touching the blob store); committing installs it
   into its blob slot the same way, then persists the manifest.
@@ -194,7 +204,7 @@ size no longer matches.
 ## Write guarantees
 
 - **Atomic JSON.** `meta.json` and `manifest.json` writes go to a sibling
-  `<target>.tmp` and are renamed over the target. A crash between the steps
+  `<target>.<pid>.<random>.tmp` and are renamed over the target. A crash between the steps
   leaves only an inert temp — never a readable half-written target — and readers
   never select a `.tmp` file. Leftover temps are collected by GC.
 - **Atomic blobs.** A blob is fully written (and hashed) under a temp name
@@ -222,13 +232,25 @@ After each new checkpoint (and each committed first-touch), and on load:
    checkpoint and every staged capture's hash;
 3. delete every file under `blobs/` that is not in `keep` (all `*.tmp` go,
    referenced or not), every `staging/` file no live capture owns, and
-   leftover `manifest.json.tmp` / `meta.json.tmp`.
+   leftover atomic-write temps (`manifest.json.*.tmp` / `meta.json.*.tmp`).
 
 This is pure reference counting: a blob shared by several checkpoints lives
 until the last retained checkpoint that references it is gone. There is no
 first-version retention (the first-row-after fallback row always lies in the
 window) and no journal pin — there is no journal. A crash during GC can only
 leave garbage; it never deletes a referenced blob.
+
+**Single-writer assumption.** One `SnapshotStore` instance must own a store
+root at a time. Per-session chains and in-memory state are instance-local,
+so two instances writing the same root can lose each other's manifest
+updates, and one instance's GC can delete the other's staging files.
+Temp names are unique per process and instance, so the failure mode is lost
+updates and ENOENT on staged commits — never a torn manifest or a wrong
+restore. The host creates exactly one store; embedders must do the same.
+`pruneStale` runs on its own chain and may race an in-flight session
+operation: a checkpoint created mid-sweep can fail (ENOENT) and roll back,
+and a staged first-touch token can lose its staging file. Both fail safe
+(the failure is surfaced, no wrong restore happens).
 
 Load filters orphan checkpoints, retains the newest 100 (rewriting the
 manifest when either changed anything), runs one GC, sets the tracked set from

@@ -37,7 +37,8 @@ while conversation rewind keeps working.
 Inspection helpers: `isLoaded(sessionId)` and `exists(path)`.
 `session.version` is the host's session format, an opaque number to the store.
 `maxFileBytes` is the per-file cap (`0` disables it); retention stays at 100
-manifests per session.
+manifests per session. `pruneStale` requires a finite, positive
+`maxAgeDays` and throws `RangeError` otherwise.
 
 ## State
 
@@ -59,6 +60,11 @@ manifests per session.
 - Mutations of one session are serialized inside the store. `restoreAfter`
   plans and applies under one lock; a per-file failure is reported in `failed`
   and does not abort the pass.
+- **Single writer**: one `SnapshotStore` instance owns a root; two instances
+  on one root are unsupported (lost manifest updates, staging GC
+  interference — fail-safe, never torn writes). A session directory that
+  is itself a symbolic link is refused: `loadSession` warns
+  `session-dir-link` and every other operation on that session throws.
 - Crash states are part of the contract: leftover `*.tmp` files and orphan
   blob files are inert and reclaimed by GC on load; a leftover restore temp
   (`<path>.dsh-rewind.tmp`) is ignored and replaced by the next restore.
@@ -71,7 +77,7 @@ manifests per session.
   `legacy-data-ignored`, `meta-missing`, `meta-corrupt`, `store-too-new`,
   `store-format-unsupported`, `session-format-mismatch`, `checkpoint-corrupt`,
   `gc-failed`, `probe-failed`, `no-location-pin`, `copy-failed`,
-  `remove-failed`. The store never returns localized text; the host renders it
+  `remove-failed`, `session-dir-link`. The store never returns localized text; the host renders it
   with `formatStoreWarning` (`src/store-warnings.ts`).
 - **Errors** — a newer store throws `UnknownStoreVersionError` with
   `code: 'store-version-unsupported'`, `version` and `source`; the host tests it
