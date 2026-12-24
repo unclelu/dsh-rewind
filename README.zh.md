@@ -16,6 +16,24 @@ DeepSeek Harness 插件：**就地回退对话到任意更早的用户消息**�
 - **对话与文件一起回退**——对齐 Claude Code 的行为：在工作过程中自动追踪 DSH 的文件编辑，让你能快速撤销改动，在偏离预期时回退到之前的状态。
 - **安全保障**——会话日志仅追加回退标记，从不删改；文件备份与还原经安全加固；**完备测试**，随 DSH 升级长期维护。安全模型：[docs/security-model.md](docs/security-model.md)。
 
+## 关于本 fork
+
+本仓库（[unclelu/dsh-rewind](https://github.com/unclelu/dsh-rewind)）是上游项目 [SiriLee/dsh-rewind](https://github.com/SiriLee/dsh-rewind) 的 fork。下文保留上游作者、文档与链接原样，在此感谢上游作者与贡献者。
+
+本 fork 已与上游脱节，**不发布到 npm**；npm 上的 `dsh-rewind-plugin` 为上游发布版。请从本地检出安装本 fork（见[安装](#安装)）。相对上游的改动：
+
+- **DSH 0.4 线**——适配 DSH `0.4.0-alpha.1`（`engines.dsh: >=0.4.0-alpha.1 <0.5.0-0`，peer 依赖同步对齐）。上游发布版适配更早的 DSH 版本线。
+- **纯 TypeScript 检查点存储**——移除 Rust 原生核心（`native/store/`、cargo 预构建），存储层改用纯 TypeScript + Node 内置模块，无需原生工具链、无分平台二进制。落盘格式升级为 v4：单个 `manifest.json` + 内容寻址的 `blobs/` 存储（见 [docs/format.md](docs/format.md)）。v3→v4 不做迁移——`rewind-snapshots/` 下的 v3 快照在首次加载时丢弃；对话日志不受影响。
+- **精简构建/发布流水线**——`npm run check` 不再运行 cargo；CI 与发布工作流不再包含 Rust 步骤。
+- **行为不变**——回退语义、引擎契约与安全模型保持不变；存储契约仅去掉原「原生不可用」降级路径。
+
+从检出安装：先构建，再在插件管理器中以 `link:<检出绝对路径>` 源添加本目录：
+
+```sh
+npm install
+npm run build
+```
+
 ## 效果预览
 
 每条用户消息的操作行都有一个 **↶ 回退** 按钮。点击后弹出模式选择浮层——「**仅回退对话**」或「**回退对话和文件**」，后者会先展示文件变更清单再确认。还可以通过 **`/rewind` 和 `/undo` 命令**便捷地选择和回退。
@@ -32,6 +50,9 @@ DeepSeek Harness 插件：**就地回退对话到任意更早的用户消息**�
 </table>
 
 ## 安装
+
+> [!NOTE]
+> 本 fork 不发布到 npm。如需使用本 fork，请从本地检出以 `link:` 方式安装，见[关于本 fork](#关于本-fork)。以下 npm 安装说明为上游原文。
 
 **命令行**：
 
@@ -167,25 +188,26 @@ dsh-rewind 提供这份契约。第三方 DSH 插件可将 dsh-rewind 作为回�
 
 ## 开发
 
-构建检查点存储需要 Rust stable、`rustfmt` 和 `clippy`。
+检查点存储为纯 TypeScript，无需原生工具链。
 
 ```sh
 npm install            # devDeps 来自 npm registry
-npm run build:native   # cargo：当前平台 addon 写入 native/prebuilds/
-npm run build          # esbuild host/client + 声明，并将原生 addon 放入 lib/
-npm run check          # 全检：Rust 格式/lint + typecheck + build + test + verify:host + 打包检查
+npm run build          # esbuild host/client + 声明
+npm run check          # 全检：typecheck + build + test + verify:host + 打包检查
 npm run typecheck      # tsc 三面编译（host + client + client-test）
-npm test               # vitest：全部单元与兼容性测试套件（需已构建 lib/native）
+npm test               # vitest：全部单元与兼容性测试套件
 node scripts/verify-host.mjs   # 端到端验证构建产物
 ```
 
-`prepack` 校验原生目标齐全并执行构建。请从 npm 或打好的 tarball 安装——git 检出的源码里没有构建好的 `lib/`。
+`prepack` 在打包前执行构建。git 检出在执行 `npm run build` 前没有构建好的 `lib/`；要使用本 fork，请把检出目录以 `link:` 源安装（见[关于本 fork](#关于本-fork)）。
 
 维护者：源码布局与架构见 [docs/architecture.md](docs/architecture.md)，harness 接口参考见 [docs/harness-reference.md](docs/harness-reference.md)。
 
 贡献指南：[CONTRIBUTING.md](CONTRIBUTING.md)
 
 ## 发布
+
+本 fork 不向 npm 发布；以下为上游的发布流程，保留供参考。
 
 通过 GitHub Actions Trusted Publishing（OIDC，无存储 `NPM_TOKEN`）发布：推送 `v<版本>` tag，CI 即带 Sigstore provenance 发布。
 

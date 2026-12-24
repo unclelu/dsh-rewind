@@ -16,6 +16,24 @@ A deliberately focused plugin with one job: **rewind to any user message, no mat
 - **Conversation and files rewind together** — Claude Code-aligned behavior: automatically tracks DSH's file edits as you work, allowing you to quickly undo changes and rewind to previous states if anything gets off track.
 - **Safety guarantees** — the session log only ever appends rewind markers and is never deleted or rewritten; file backup and restore are hardened; tests are comprehensive, and maintenance continues across DSH upgrades. Security model: [docs/security-model.md](docs/security-model.md).
 
+## About this fork
+
+This repository ([unclelu/dsh-rewind](https://github.com/unclelu/dsh-rewind)) is a fork of the upstream project [SiriLee/dsh-rewind](https://github.com/SiriLee/dsh-rewind). Upstream authoring, documentation and links below are preserved as-is — thank you to the upstream author and contributors.
+
+The fork has diverged from upstream and **is not published to npm**; the npm package `dsh-rewind-plugin` is the upstream's release. Install this fork from a local checkout instead (see [Install](#install)). Changes relative to upstream:
+
+- **DSH 0.4 line** — adapted to DSH `0.4.0-alpha.1` (`engines.dsh: >=0.4.0-alpha.1 <0.5.0-0`, peer dependencies aligned). Upstream releases target earlier DSH lines.
+- **Pure-TypeScript checkpoint store** — the Rust native core (`native/store/`, cargo prebuilds) is removed; the store is now plain TypeScript on Node built-ins, so there are no per-platform binaries and no Rust toolchain is needed to build. The on-disk format is v4: a single `manifest.json` plus a content-addressed `blobs/` store (see [docs/format.md](docs/format.md)). There is no v3→v4 migration — v3 snapshots under `rewind-snapshots/` are discarded on first load; conversation logs are never touched.
+- **Simplified build/release pipeline** — `npm run check` no longer runs cargo; the CI and publish workflows carry no Rust steps.
+- **Unchanged behavior** — rewind semantics, the engine contract and the security model are unchanged; the store contract loses only the former native-unavailable degradation path.
+
+Install from a checkout: build first, then add the directory to DSH as a `link:<absolute path>` source in the plugin manager:
+
+```sh
+npm install
+npm run build
+```
+
 ## Preview
 
 Every user message carries a **↶ rewind** button in its action row. Clicking it opens a mode-selection popover — "**rewind conversation only**" or "**rewind conversation and files**", the latter showing the file-change list for confirmation first. You can also pick and rewind conveniently via the **`/rewind` and `/undo` commands**.
@@ -32,6 +50,9 @@ Every user message carries a **↶ rewind** button in its action row. Clicking i
 </table>
 
 ## Install
+
+> [!NOTE]
+> This fork is not published to npm. For this fork, install from a local checkout via `link:` — see [About this fork](#about-this-fork). The npm instructions below are upstream's.
 
 **Command line**:
 
@@ -167,25 +188,26 @@ This plugin only appends rewind-marker events to the session log; it never delet
 
 ## Development
 
-Building the checkpoint store requires Rust stable with `rustfmt` and `clippy`.
+The checkpoint store is pure TypeScript — no native toolchain needed.
 
 ```sh
 npm install            # devDeps from the npm registry
-npm run build:native   # cargo: current platform addon into native/prebuilds/
-npm run build          # esbuild host/client + declarations, stages native addons into lib/
-npm run check          # full gate: Rust format/lint + typecheck + build + test + verify:host + pack check
+npm run build          # esbuild host/client + declarations
+npm run check          # full gate: typecheck + build + test + verify:host + pack check
 npm run typecheck      # tsc on all three surfaces (host + client + client-test)
-npm test               # vitest: all unit and compatibility suites (needs built lib/native)
+npm test               # vitest: all unit and compatibility suites
 node scripts/verify-host.mjs   # end-to-end verification of the built artifact
 ```
 
-`prepack` verifies the native target set and runs the build. Install from npm or a packed tarball — a git checkout has no built `lib/`.
+`prepack` runs the build before packing. A git checkout has no built `lib/` until you run `npm run build`; to use this fork, install the checkout as a `link:` source (see [About this fork](#about-this-fork)).
 
 Maintainers: the source layout and architecture are in [docs/architecture.md](docs/architecture.md); the harness interface reference is in [docs/harness-reference.md](docs/harness-reference.md).
 
 Contributing guide: [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Release
+
+This fork does not publish to npm; the upstream release workflow below is kept for reference.
 
 Releases go out through GitHub Actions Trusted Publishing (OIDC, no stored `NPM_TOKEN`): push a `v<version>` tag and CI publishes with Sigstore provenance.
 
