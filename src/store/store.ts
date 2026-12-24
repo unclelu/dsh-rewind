@@ -9,6 +9,7 @@
  * @module dsh-rewind/store/store
  */
 
+import { randomUUID } from 'node:crypto'
 import { lstat, readdir, rename, stat } from 'node:fs/promises'
 import type { Dirent, Stats } from 'node:fs'
 import { dirname, join } from 'node:path'
@@ -151,6 +152,14 @@ function sequenceOf(checkpoints: readonly Checkpoint[]): string {
   return checkpoints.map(checkpoint => `${checkpoint.time}:${checkpoint.messageId}`).join('\n')
 }
 
+/** Internal: the session directory itself is a symbolic link; refuse the session. */
+class LinkedSessionDirError extends Error {
+  constructor(readonly dir: string) {
+    super(`session directory is a symbolic link: ${dir}`)
+    this.name = 'LinkedSessionDirError'
+  }
+}
+
 export class SnapshotStore {
   private readonly root: string
   private readonly maxFileBytes: number
@@ -158,6 +167,7 @@ export class SnapshotStore {
   private readonly chains = new Map<string, Promise<void>>()
   private readonly legacyWarned = new Set<string>()
   private blobTempSeq = 0
+  private readonly instanceTag = randomUUID().slice(0, 8)
 
   constructor(root: string, opts?: SnapshotStoreOptions) {
     this.root = root
@@ -198,18 +208,25 @@ export class SnapshotStore {
     session: StoreSession,
     opts?: { readonly force?: boolean },
   ): Promise<{ warnings: StoreWarning[] }> {
-    return this.runExclusive(session.id, async () => {
-      const state = this.getOrCreateState(session.id)
-      if (state.loaded && opts?.force !== true) {
-        return { warnings: [] }
+    try {
+      return await this.runExclusive(session.id, async () => {
+        const state = this.getOrCreateState(session.id)
+        if (state.loaded && opts?.force !== true) {
+          return { warnings: [] }
+        }
+        state.loaded = false
+        this.resetState(state)
+        const warnings: StoreWarning[] = []
+        await this.loadLocked(session, state, warnings)
+        state.loaded = true
+        return { warnings }
+      })
+    } catch (error) {
+      if (error instanceof LinkedSessionDirError) {
+        return { warnings: [warning('session-dir-link', session.id)] }
       }
-      state.loaded = false
-      this.resetState(state)
-      const warnings: StoreWarning[] = []
-      await this.loadLocked(session, state, warnings)
-      state.loaded = true
-      return { warnings }
-    })
+      throw error
+    }
   }
 
   // --- Checkpoint creation and first-touch capture -------------------------
@@ -399,8 +416,8 @@ export class SnapshotStore {
     readonly maxAgeDays: number
     readonly dryRun?: boolean
   }): Promise<PruneStaleReport> {
-    if (!Number.isFinite(opts.maxAgeDays) || opts.maxAgeDays < 0) {
-      throw new RangeError(`maxAgeDays must be finite and non-negative, got ${opts.maxAgeDays}`)
+    if (!Number.isFinite(opts.maxAgeDays) || opts.maxAgeDays <= 0) {
+      throw new RangeError(`maxAgeDays must be finite and positive, got ${opts.maxAgeDays}`)
     }
     const run = this.pruneChain.then(() => this.pruneLocked(opts.keepActiveId, opts.maxAgeDays, opts.dryRun === true))
     this.pruneChain = run.then(() => undefined, () => undefined)
@@ -498,10 +515,29 @@ export class SnapshotStore {
     return state
   }
 
-  /** Serialize per-session operations on a promise chain; rejections reach the caller. */
+  /** Whether the session directory itself is a symbolic link (or junction). */
+  private async sessionDirIsLink(sessionId: string): Promise<boolean> {
+    try {
+      return (await lstat(this.sessionDir(sessionId))).isSymbolicLink()
+    } catch {
+      return false
+    }
+  }
+
+  /**
+   * Serialize per-session operations on a promise chain; rejections reach the
+   * caller. A session directory that is a symbolic link is refused before
+   * the operation runs, so no code path reads, writes or deletes through a
+   * link planted at `<root>/<sessionId>`.
+   */
   private runExclusive<T>(sessionId: string, fn: () => Promise<T>): Promise<T> {
     const previous = this.chains.get(sessionId) ?? Promise.resolve()
-    const run = previous.then(fn)
+    const run = previous.then(async () => {
+      if (await this.sessionDirIsLink(sessionId)) {
+        throw new LinkedSessionDirError(this.sessionDir(sessionId))
+      }
+      return fn()
+    })
     const tail: Promise<void> = run.then(
       () => undefined,
       () => undefined,
@@ -744,7 +780,7 @@ export class SnapshotStore {
         warnings.push(warning('no-location-pin', filePath))
         return previous
       }
-      if (await this.contentUnchanged(filePath, previous, live)) {
+      if (await this.contentUnchanged(sessionId, filePath, previous, live)) {
         return { ...previous, mode: modeOf(live), parent }
       }
       const v = this.takeNextVersion(state, filePath)
@@ -766,9 +802,21 @@ export class SnapshotStore {
     return { v, blob: null, parent }
   }
 
-  /** Stat fast path first (same size, mtime not newer than the row), then hash compare. */
-  private async contentUnchanged(filePath: string, previous: FileState, live: Stats): Promise<boolean> {
+  /**
+   * Whether the live file still holds the recorded bytes. The recorded blob
+   * slot must exist at the recorded size first — a missing or short blob
+   * reports "changed", so capture re-copies the bytes and heals the slot.
+   * Then the stat fast path (same size, mtime not newer than the row), then
+   * a hash compare.
+   */
+  private async contentUnchanged(sessionId: string, filePath: string, previous: FileState, live: Stats): Promise<boolean> {
     if (previous.blob === null || previous.size === undefined) return false
+    try {
+      const blobStats = await lstat(this.blobPath(sessionId, previous.blob))
+      if (!blobStats.isFile() || blobStats.size !== previous.size) return false
+    } catch {
+      return false
+    }
     if (live.size === previous.size && previous.mtimeMs !== undefined && live.mtimeMs <= previous.mtimeMs) {
       return true
     }
@@ -787,7 +835,7 @@ export class SnapshotStore {
     const blobsDir = join(this.sessionDir(sessionId), BLOBS_DIR)
     await ensureDir(blobsDir)
     this.blobTempSeq++
-    const temp = join(blobsDir, `incoming-${process.pid}-${this.blobTempSeq}.tmp`)
+    const temp = join(blobsDir, `incoming-${process.pid}-${this.instanceTag}-${this.blobTempSeq}.tmp`)
     const written = await copyWithHash(sourcePath, temp, this.maxFileBytes)
     const slot = this.blobPath(sessionId, written.hash)
     try {
@@ -1062,6 +1110,15 @@ export class SnapshotStore {
         blobOk = false
       }
       if (!blobOk) {
+        // The live file may already hold the recorded bytes; then there is
+        // nothing to restore and no failure to report.
+        if (live !== null && live.isFile()) {
+          try {
+            if (await hashFile(path) === row.blob) continue
+          } catch {
+            // fall through to the failure below
+          }
+        }
         failed.push({ path, message: 'recorded version is missing or has the wrong size' })
         continue
       }
@@ -1159,8 +1216,16 @@ export class SnapshotStore {
     }
 
     const dir = this.sessionDir(sessionId)
-    for (const tempName of [`${MANIFEST_FILE}.tmp`, `${META_FILE}.tmp`]) {
-      const file = join(dir, tempName)
+    let dirEntries: string[]
+    try {
+      dirEntries = await readdir(dir)
+    } catch {
+      dirEntries = []
+    }
+    for (const name of dirEntries) {
+      if (!name.endsWith('.tmp')) continue
+      if (!name.startsWith(`${MANIFEST_FILE}.`) && !name.startsWith(`${META_FILE}.`)) continue
+      const file = join(dir, name)
       try {
         await removeFileForce(file)
       } catch (error) {

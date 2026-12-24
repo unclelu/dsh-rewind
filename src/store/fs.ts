@@ -9,7 +9,7 @@
  * @module dsh-rewind/store/fs
  */
 
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { copyFile, lstat, mkdir, readFile, readdir, realpath, rename, rm, stat, writeFile, chmod } from 'node:fs/promises'
 import { createReadStream, createWriteStream } from 'node:fs'
 import * as path from 'node:path'
@@ -259,14 +259,21 @@ export async function removePathForce(p: string, recursive: boolean): Promise<vo
 
 /** Atomic JSON write: fresh temp in the same directory, then rename over. */
 export async function atomicWriteJson(file: string, json: string): Promise<void> {
-  const temp = `${file}.tmp`
-  try {
-    await removeFileForce(temp)
-  } catch {
-    // a leftover temp that cannot be removed surfaces at the wx open below
-  }
+  const temp = `${file}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`
   await writeFile(temp, json, { encoding: 'utf8', flag: 'wx' })
-  await rename(temp, file)
+  // On Windows a rename over an existing target can transiently fail with
+  // EPERM while a concurrent writer renames onto the same file. The temp
+  // name is unique, so retrying the rename is safe.
+  for (let attempt = 0; ; attempt++) {
+    try {
+      await rename(temp, file)
+      return
+    } catch (error) {
+      const code = errorCode(error)
+      if (attempt >= 9 || (code !== 'EPERM' && code !== 'EBUSY' && code !== 'EACCES')) throw error
+      await new Promise(resolve => setTimeout(resolve, 5 + attempt * 5))
+    }
+  }
 }
 
 /** Recursive directory size + last-active mtime; `.tmp` entries skipped, errors silent. */

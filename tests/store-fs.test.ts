@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import { mkdtemp, readFile, symlink, writeFile, lstat } from 'node:fs/promises'
+import { lstat, mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import * as path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -12,6 +12,10 @@ import {
   dirSizeAndLastActive,
   isTrackableFile,
   isUnsafeTarget,
+  lexicalNormalize,
+  locationPin,
+  parentStillMatches,
+  realpathOf,
 } from '../src/store/fs.ts'
 
 const dirs: string[] = []
@@ -56,6 +60,46 @@ describe('store fs primitives', () => {
     await atomicWriteJson(file, '{"a":1}')
     expect(await readFile(victim, 'utf8')).toBe('keep me')
     expect(await readFile(file, 'utf8')).toBe('{"a":1}')
+  })
+
+  it('atomicWriteJson concurrent writers on one file all resolve and leave no temp', async () => {
+    const dir = await tempDir()
+    const file = path.join(dir, 'data.json')
+    await Promise.all(Array.from({ length: 8 }, (_, i) => atomicWriteJson(file, `{"i":${i}}`)))
+    const content = JSON.parse(await readFile(file, 'utf8')) as { i: number }
+    expect(content.i).toBeGreaterThanOrEqual(0)
+    expect(content.i).toBeLessThan(8)
+    const leftovers = (await readdir(dir)).filter(name => name.endsWith('.tmp'))
+    expect(leftovers).toEqual([])
+  })
+
+  it('lexicalNormalize resolves dot segments without touching the filesystem', () => {
+    const dir = path.join(path.parse(process.cwd()).root, 'a', 'b')
+    expect(lexicalNormalize(path.join(dir, 'sub', '..', 'file.txt'))).toBe(path.join(dir, 'file.txt'))
+    expect(lexicalNormalize(path.join(dir, '.', 'file.txt'))).toBe(path.join(dir, 'file.txt'))
+  })
+
+  it('locationPin resolves the parent, and missing chains under the nearest survivor', async () => {
+    const dir = await tempDir()
+    const real = await realpathOf(dir)
+    await mkdir(path.join(dir, 'sub'), { recursive: true })
+    expect(await locationPin(path.join(dir, 'sub', 'f.txt'))).toBe(path.join(real, 'sub'))
+    expect(await locationPin(path.join(dir, 'missing', 'deep', 'f.txt'))).toBe(path.join(real, 'missing', 'deep'))
+  })
+
+  it('parentStillMatches accepts the recorded pin and strictly-inside survivors only', async () => {
+    const dir = await tempDir()
+    const real = await realpathOf(dir)
+    const pin = path.join(real, 'a', 'b')
+    await mkdir(path.join(dir, 'a', 'b'), { recursive: true })
+    const file = path.join(dir, 'a', 'b', 'f.txt')
+    expect(await parentStillMatches(file, pin)).toBe(true)
+    expect(await parentStillMatches(file, path.join(real, 'elsewhere'))).toBe(false)
+    expect(await parentStillMatches(file, '')).toBe(false)
+    expect(await parentStillMatches(file, null)).toBe(false)
+    await rm(path.join(dir, 'a', 'b'), { recursive: true, force: true })
+    expect(await parentStillMatches(file, pin)).toBe(true)
+    expect(await parentStillMatches(file, path.join(real, 'a'))).toBe(false)
   })
 
   it('copyWithHash hashes in one pass and aborts past the cap', async () => {

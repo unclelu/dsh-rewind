@@ -18,6 +18,7 @@ const TEXT: Record<StoreWarningCode, (warning: StoreWarning) => string> = {
   'no-location-pin': warning => `checkpoint skipped ${warning.subject}: no location pin`,
   'copy-failed': warning => `checkpoint copy failed for ${warning.subject}: ${warning.detail ?? ''}`,
   'remove-failed': warning => `failed to remove ${warning.subject}: ${warning.detail ?? ''}`,
+  'session-dir-link': warning => `checkpoint storage for ${warning.subject} refused: session directory is a symbolic link`,
 }
 
 /** Render one store warning as the host log line text (without the prefix). */

@@ -502,3 +502,62 @@ describe('the pure-TypeScript store has no native availability gate', () => {
     await checkpoint(['m1'])
   })
 })
+
+describe('linked session directories', () => {
+  it('refuses a session directory that is a symbolic link and deletes nothing outside the root', async () => {
+    const outside = join(root, 'outside')
+    await mkdir(join(outside, 'blobs'), { recursive: true })
+    await mkdir(join(outside, 'checkpoints'), { recursive: true })
+    await writeFile(join(outside, 'meta.json'), 'not json')
+    await writeFile(join(outside, 'manifest.json'), 'SENTINEL')
+    await writeFile(join(outside, 'blobs', 'keep.txt'), 'keep')
+    await writeFile(join(outside, 'checkpoints', 'keep.txt'), 'keep')
+    await mkdir(storeRoot, { recursive: true })
+    let linked = true
+    try {
+      await symlink(outside, join(storeRoot, sessionId), process.platform === 'win32' ? 'junction' : 'dir')
+    } catch {
+      linked = false
+    }
+    if (!linked) return
+
+    const result = await store.loadSession(view(['m1']))
+    expect(result.warnings).toContainEqual({ code: 'session-dir-link', subject: sessionId })
+    expect(await readFile(join(outside, 'meta.json'), 'utf8')).toBe('not json')
+    expect(await readFile(join(outside, 'manifest.json'), 'utf8')).toBe('SENTINEL')
+    expect(await readFile(join(outside, 'blobs', 'keep.txt'), 'utf8')).toBe('keep')
+    expect(await readFile(join(outside, 'checkpoints', 'keep.txt'), 'utf8')).toBe('keep')
+    await expect(store.createCheckpoints(sessionId, 4, ['m1'])).rejects.toThrow(/symbolic link/)
+  })
+})
+
+describe('blob self-heal', () => {
+  it('reinstalls a missing blob at the next checkpoint boundary', async () => {
+    await store.loadSession(view(['m1', 'm2', 'm3']))
+    await checkpoint(['m1'])
+    const file = await touch('a.txt', 'one')
+    const cap = await store.captureFirstTouch(sessionId, file)
+    expect(cap.recorded).toBe(true)
+    await checkpoint(['m2'])
+    const row = (await readCheckpoint('m2')).files[file]!
+    const blobPath = join(storeRoot, sessionId, 'blobs', row.blob!.slice(0, 2), row.blob!)
+    await stat(blobPath)
+    await rm(blobPath)
+    await expect(stat(blobPath)).rejects.toThrow()
+
+    await checkpoint(['m3'])
+    await expect(stat(blobPath)).resolves.toBeDefined()
+  })
+})
+
+describe('two store instances on one root', () => {
+  it('sequential checkpoint creation from a second instance does not throw', async () => {
+    const other = new SnapshotStore(storeRoot)
+    await store.loadSession(view(['m1', 'm2']))
+    await checkpoint(['m1'])
+    await other.loadSession(view(['m1', 'm2']))
+    await expect(other.createCheckpoints(sessionId, 4, ['m2'])).resolves.toEqual({ warnings: [] })
+    const parsed = JSON.parse(await readFile(join(storeRoot, sessionId, 'manifest.json'), 'utf8')) as { checkpoints: unknown[] }
+    expect(Array.isArray(parsed.checkpoints)).toBe(true)
+  })
+})

@@ -117,6 +117,7 @@ export type StoreWarningCode =
   | 'no-location-pin'
   | 'copy-failed'
   | 'remove-failed'
+  | 'session-dir-link'
 
 /** One store warning: a stable code plus the raw subject/detail it refers to. */
 export interface StoreWarning {

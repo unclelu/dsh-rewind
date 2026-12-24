@@ -100,7 +100,8 @@ describe('pruneStale', () => {
     expect(store.isLoaded('old-session')).toBe(false)
   })
 
-  it('rejects negative and non-finite maxAgeDays with RangeError', async () => {
+  it('rejects non-positive and non-finite maxAgeDays with RangeError', async () => {
+    await expect(store.pruneStale({ maxAgeDays: 0 })).rejects.toBeInstanceOf(RangeError)
     await expect(store.pruneStale({ maxAgeDays: -1 })).rejects.toBeInstanceOf(RangeError)
     await expect(store.pruneStale({ maxAgeDays: Number.NaN })).rejects.toBeInstanceOf(RangeError)
     await expect(store.pruneStale({ maxAgeDays: Number.POSITIVE_INFINITY })).rejects.toBeInstanceOf(RangeError)

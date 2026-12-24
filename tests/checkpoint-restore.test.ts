@@ -257,6 +257,24 @@ describe('safety rules', () => {
     expect(await readFile(file, 'utf8')).toBe('two')
   })
 
+  it('treats a missing version as satisfied when the live file already matches', async () => {
+    await prepare(['m1', 'm2'])
+    await checkpoint(['m1'])
+    const file = await touch('a.txt', 'one')
+    await capture(file)
+    await checkpoint(['m2'])
+    const manifest = JSON.parse(await readFile(join(storeRoot, sessionId, 'manifest.json'), 'utf8')) as {
+      checkpoints: { messageId: string; files: Record<string, { blob: string }> }[]
+    }
+    const hash = manifest.checkpoints.find(cp => cp.messageId === 'm2')!.files[file]!.blob
+    await rm(join(storeRoot, sessionId, 'blobs', hash.slice(0, 2), hash))
+
+    const outcome = await store.restoreAfter(sessionId, 'm1')
+    expect(outcome.failed).toEqual([])
+    expect(outcome.restored).toEqual([])
+    expect(await readFile(file, 'utf8')).toBe('one')
+  })
+
   it('orders preview paths by UTF-8 bytes, not locale', async () => {
     await prepare(['m1', 'm2'])
     await checkpoint(['m1'])
