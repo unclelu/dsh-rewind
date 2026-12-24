@@ -216,7 +216,7 @@ describe('safety rules', () => {
     await writeFile(file, 'two')
     const victim = join(root, 'victim.txt')
     await writeFile(victim, 'victim')
-    await symlink(victim, `${file}.rewind-tmp`)
+    await symlink(victim, `${file}.dsh-rewind.tmp`)
 
     const outcome = await store.restoreAfter(sessionId, 'm1')
     expect(outcome.restored).toEqual([file])
@@ -231,7 +231,7 @@ describe('safety rules', () => {
     await capture(file)
     await checkpoint(['m2'])
     await writeFile(file, 'two')
-    await rm(join(storeRoot, sessionId, 'versions'), { recursive: true, force: true })
+    await rm(join(storeRoot, sessionId, 'blobs'), { recursive: true, force: true })
 
     const outcome = await store.restoreAfter(sessionId, 'm1')
     expect(outcome.failed).toHaveLength(1)
@@ -246,9 +246,11 @@ describe('safety rules', () => {
     await capture(file)
     await checkpoint(['m2'])
     await writeFile(file, 'two')
-    const versions = join(storeRoot, sessionId, 'versions')
-    const names = await (await import('node:fs/promises')).readdir(versions)
-    await truncate(join(versions, names[0]!), 1)
+    const manifest = JSON.parse(await readFile(join(storeRoot, sessionId, 'manifest.json'), 'utf8')) as {
+      checkpoints: { messageId: string; files: Record<string, { blob: string }> }[]
+    }
+    const hash = manifest.checkpoints.find(cp => cp.messageId === 'm2')!.files[file]!.blob
+    await truncate(join(storeRoot, sessionId, 'blobs', hash.slice(0, 2), hash), 1)
 
     const outcome = await store.restoreAfter(sessionId, 'm1')
     expect(outcome.failed).toHaveLength(1)
@@ -281,7 +283,7 @@ describe('safety rules', () => {
 
     // A leftover restore temp (a crash before the rename) leaves the target at
     // its old content; the next restore replaces it.
-    const temp = `${file}.rewind-tmp`
+    const temp = `${file}.dsh-rewind.tmp`
     await writeFile(temp, 'on')
     expect(await readFile(file, 'utf8')).toBe('two')
 

@@ -3,8 +3,7 @@
  * retention window, load/orphan cleanup and the fail-closed metadata rules.
  * Everything runs against real files under a temporary directory.
  */
-import { createHash } from 'node:crypto'
-import { link, mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, writeFile } from 'node:fs/promises'
+import { link, mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, utimes, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
@@ -35,23 +34,42 @@ async function checkpoint(messageIds: readonly string[], version = 4): Promise<v
   expect(result.warnings).toEqual([])
 }
 
-/** Spec-derived manifest name (docs/format.md), independent of the implementation. */
-function checkpointFileName(messageId: string): string {
-  const safe = messageId.replace(/[^a-zA-Z0-9._-]/g, '_')
-  return `${safe}-${createHash('sha256').update(messageId).digest('hex').slice(0, 8)}.json`
+async function readManifestCheckpoints(): Promise<Checkpoint[]> {
+  const raw = await readFile(join(storeRoot, sessionId, 'manifest.json'), 'utf8')
+  return (JSON.parse(raw) as { checkpoints: Checkpoint[] }).checkpoints
 }
 
 async function readCheckpoint(messageId: string): Promise<Checkpoint> {
-  const raw = await readFile(join(storeRoot, sessionId, 'checkpoints', checkpointFileName(messageId)), 'utf8')
-  return JSON.parse(raw) as Checkpoint
+  const found = (await readManifestCheckpoints()).find(cp => cp.messageId === messageId)
+  if (found === undefined) throw new Error(`no checkpoint for ${messageId}`)
+  return found
 }
 
 async function checkpointFiles(): Promise<string[]> {
-  return (await readdir(join(storeRoot, sessionId, 'checkpoints'))).filter(name => name.endsWith('.json')).sort()
+  return (await readManifestCheckpoints()).map(cp => cp.messageId)
 }
 
-async function versionFiles(): Promise<string[]> {
-  return (await readdir(join(storeRoot, sessionId, 'versions')).catch(() => [] as string[])).sort()
+async function blobFiles(): Promise<string[]> {
+  const found: string[] = []
+  async function walk(dir: string): Promise<void> {
+    let entries
+    try {
+      entries = await readdir(dir, { withFileTypes: true })
+    } catch {
+      return
+    }
+    for (const entry of entries) {
+      const full = join(dir, entry.name)
+      if (entry.isDirectory()) await walk(full)
+      else if (!entry.name.endsWith('.tmp')) found.push(full)
+    }
+  }
+  await walk(join(storeRoot, sessionId, 'blobs'))
+  return found.sort()
+}
+
+async function stagingFiles(): Promise<string[]> {
+  return (await readdir(join(storeRoot, sessionId, 'staging')).catch(() => [] as string[])).sort()
 }
 
 beforeEach(async () => {
@@ -78,7 +96,7 @@ describe('checkpoint creation', () => {
     const first = await store.captureFirstTouch(sessionId, file)
     expect(first.recorded).toBe(true)
     const m2 = await readCheckpoint('m2')
-    expect(m2.files[file]).toMatchObject({ v: 1, blob: expect.stringMatching(/^[0-9a-f]{16}@v1$/), size: 3 })
+    expect(m2.files[file]).toMatchObject({ v: 1, blob: expect.stringMatching(/^[0-9a-f]{64}$/), size: 3 })
     expect((await readCheckpoint('m1')).files).toEqual({})
   })
 
@@ -89,7 +107,7 @@ describe('checkpoint creation', () => {
     expect((await store.captureFirstTouch(sessionId, file)).recorded).toBe(true)
     expect((await store.captureFirstTouch(sessionId, file)).recorded).toBe(false)
     expect(Object.keys((await readCheckpoint('m1')).files)).toEqual([file])
-    expect(await versionFiles()).toHaveLength(1)
+    expect(await blobFiles()).toHaveLength(1)
   })
 
   it('stages a first touch without exposing it until commit', async () => {
@@ -100,11 +118,13 @@ describe('checkpoint creation', () => {
     expect(staged).toMatchObject({ staged: true, token: expect.any(String), warnings: [] })
     expect((await readCheckpoint('m1')).files).toEqual({})
     expect(await store.preview(sessionId, 'm1')).toMatchObject({ files: [], skipped: [], noCheckpoint: false })
-    expect(await versionFiles()).toHaveLength(1)
+    expect(await stagingFiles()).toHaveLength(1)
+    expect(await blobFiles()).toEqual([])
 
     await store.discardFirstTouch(sessionId, staged.token!)
     expect((await readCheckpoint('m1')).files).toEqual({})
-    expect(await versionFiles()).toEqual([])
+    expect(await stagingFiles()).toEqual([])
+    expect(await blobFiles()).toEqual([])
   })
 
   it('commits a staged first touch exactly once', async () => {
@@ -113,10 +133,10 @@ describe('checkpoint creation', () => {
     const file = await touch('a.txt', 'one')
     const staged = await store.stageFirstTouch(sessionId, file)
     expect(await store.commitFirstTouch(sessionId, staged.token!)).toMatchObject({ recorded: true, warnings: [] })
-    expect((await readCheckpoint('m1')).files[file]).toMatchObject({ v: 1, blob: expect.stringMatching(/@v1$/), size: 3 })
+    expect((await readCheckpoint('m1')).files[file]).toMatchObject({ v: 1, blob: expect.stringMatching(/^[0-9a-f]{64}$/), size: 3 })
     expect((await store.commitFirstTouch(sessionId, staged.token!)).recorded).toBe(false)
     expect(await store.discardFirstTouch(sessionId, staged.token!)).toBeUndefined()
-    expect(await versionFiles()).toHaveLength(1)
+    expect(await blobFiles()).toHaveLength(1)
   })
 
   it('reuses the staged preimage when the same path is staged twice', async () => {
@@ -131,7 +151,7 @@ describe('checkpoint creation', () => {
     await store.discardFirstTouch(sessionId, first.token!)
     expect((await store.commitFirstTouch(sessionId, second.token!)).recorded).toBe(true)
     expect((await readCheckpoint('m1')).files[file]).toMatchObject({ v: 1, size: 3 })
-    expect(await versionFiles()).toHaveLength(1)
+    expect(await blobFiles()).toHaveLength(1)
   })
 
   it('discards staged preimages and their blobs on abandonCurrent', async () => {
@@ -139,9 +159,10 @@ describe('checkpoint creation', () => {
     await checkpoint(['m1'])
     const file = await touch('a.txt', 'one')
     const staged = await store.stageFirstTouch(sessionId, file)
-    expect(await versionFiles()).toHaveLength(1)
+    expect(await stagingFiles()).toHaveLength(1)
     await store.abandonCurrent(sessionId)
-    expect(await versionFiles()).toEqual([])
+    expect(await stagingFiles()).toEqual([])
+    expect(await blobFiles()).toEqual([])
     expect((await store.commitFirstTouch(sessionId, staged.token!)).recorded).toBe(false)
     expect((await readCheckpoint('m1')).files).toEqual({})
   })
@@ -152,7 +173,7 @@ describe('checkpoint creation', () => {
     const file = join(ws, 'created.txt')
     expect((await store.captureFirstTouch(sessionId, file)).recorded).toBe(true)
     expect((await readCheckpoint('m1')).files[file]).toMatchObject({ v: 1, blob: null })
-    expect(await versionFiles()).toHaveLength(0)
+    expect(await blobFiles()).toHaveLength(0)
   })
 
   it('rechecks tracked files at the next boundary and reuses unchanged versions', async () => {
@@ -163,13 +184,40 @@ describe('checkpoint creation', () => {
 
     await checkpoint(['m2'])
     const m2 = await readCheckpoint('m2')
-    expect(m2.files[file]).toMatchObject({ v: 1, blob: expect.stringMatching(/@v1$/) })
+    expect(m2.files[file]).toMatchObject({ v: 1, blob: expect.stringMatching(/^[0-9a-f]{64}$/) })
 
     await writeFile(file, 'two')
     await checkpoint(['m3'])
     const m3 = await readCheckpoint('m3')
-    expect(m3.files[file]).toMatchObject({ v: 2, blob: expect.stringMatching(/@v2$/), size: 3 })
-    expect(await versionFiles()).toHaveLength(2)
+    expect(m3.files[file]).toMatchObject({ v: 2, blob: expect.stringMatching(/^[0-9a-f]{64}$/), size: 3 })
+    expect(await blobFiles()).toHaveLength(2)
+  })
+
+  it('stores identical content under one content-addressed blob', async () => {
+    await store.loadSession(view(['m1']))
+    await checkpoint(['m1'])
+    const a = await touch('a.txt', 'same')
+    const b = await touch('b.txt', 'same')
+    expect((await store.captureFirstTouch(sessionId, a)).recorded).toBe(true)
+    expect((await store.captureFirstTouch(sessionId, b)).recorded).toBe(true)
+    expect(await blobFiles()).toHaveLength(1)
+    const files = (await readCheckpoint('m1')).files
+    expect(files[a]!.blob).toBe(files[b]!.blob)
+  })
+
+  it('reuses the previous row on the stat fast path when mtime is not newer', async () => {
+    await store.loadSession(view(['m1']))
+    await checkpoint(['m1'])
+    const file = await touch('a.txt', 'one')
+    await store.captureFirstTouch(sessionId, file)
+    const before = (await readCheckpoint('m1')).files[file]!
+    // Same-size edit with the mtime forced not-newer than the recorded row:
+    // the stat fast path reuses the row without hashing (documented behavior).
+    await writeFile(file, 'two')
+    const past = new Date((before.mtimeMs ?? 0) - 1000)
+    await utimes(file, past, past)
+    await checkpoint(['m2'])
+    expect((await readCheckpoint('m2')).files[file]).toMatchObject({ v: 1, blob: before.blob })
   })
 
   it('keeps the previous row when a tracked file grows over the cap', async () => {
@@ -215,11 +263,11 @@ describe('checkpoint creation', () => {
 
   it.runIf(posixOnly)('does not follow a symlink planted at a JSON temp name', async () => {
     await store.loadSession(view(['m1']))
-    const dir = join(storeRoot, sessionId, 'checkpoints')
+    const dir = join(storeRoot, sessionId)
     await mkdir(dir, { recursive: true })
     const victim = join(root, 'victim.json')
     await writeFile(victim, 'victim', 'utf8')
-    await symlink(victim, join(dir, `${checkpointFileName('m1')}.tmp`))
+    await symlink(victim, join(dir, 'manifest.json.tmp'))
     await checkpoint(['m1'])
     expect(await readFile(victim, 'utf8')).toBe('victim')
     expect(await readCheckpoint('m1')).toBeDefined()
@@ -230,10 +278,10 @@ describe('checkpoint creation', () => {
     await checkpoint(['m1'])
     const file = await touch('a.txt', 'one')
     await store.captureFirstTouch(sessionId, file)
-    // Make the next manifest write fail after the current reference was set.
-    const checkpoints = join(storeRoot, sessionId, 'checkpoints')
-    await rm(checkpoints, { recursive: true, force: true })
-    await writeFile(checkpoints, 'not a directory')
+    // Make the next manifest write fail after the current was reset.
+    const manifest = join(storeRoot, sessionId, 'manifest.json')
+    await rm(manifest, { force: true })
+    await mkdir(manifest)
     await expect(store.createCheckpoints(sessionId, 4, ['m2'])).rejects.toThrow()
     const later = join(ws, 'later.txt')
     await writeFile(later, 'two')
@@ -277,13 +325,14 @@ describe('load and retention', () => {
   it('drops and records a corrupt manifest', async () => {
     await store.loadSession(view(['m1', 'm2']))
     await checkpoint(['m1', 'm2'])
-    const file = join(storeRoot, sessionId, 'checkpoints', checkpointFileName('m2'))
-    await writeFile(file, '{', 'utf8')
+    const manifest = join(storeRoot, sessionId, 'manifest.json')
+    await writeFile(manifest, '{', 'utf8')
     const reopened = new SnapshotStore(storeRoot)
     const result = await reopened.loadSession(view(['m1', 'm2']))
-    expect(result.warnings).toContainEqual({ code: 'checkpoint-corrupt', subject: sessionId, detail: checkpointFileName('m2') })
-    await expect(stat(file)).rejects.toThrow()
-    expect(await readdir(join(storeRoot, sessionId, 'checkpoints'))).toHaveLength(1)
+    expect(result.warnings).toContainEqual({ code: 'checkpoint-corrupt', subject: 'manifest.json' })
+    await expect(stat(manifest)).rejects.toThrow()
+    await expect(stat(join(storeRoot, sessionId, 'blobs'))).rejects.toThrow()
+    await expect(stat(join(storeRoot, sessionId, 'staging'))).rejects.toThrow()
   })
 
   it('retains only the newest 100 manifests', async () => {
@@ -305,12 +354,12 @@ describe('load and retention', () => {
     const all = ['m1', ...ids]
     for (const id of ids) await checkpoint([id])
     // m1 is evicted; the 100 newer manifests all point at v2.
-    expect(await versionFiles()).toHaveLength(1)
+    expect(await blobFiles()).toHaveLength(1)
     expect((await readCheckpoint('n100')).files[file]).toMatchObject({ v: 2 })
     // Loading with the full log keeps the same window.
     const reopened = new SnapshotStore(storeRoot)
     await reopened.loadSession(view(all))
-    expect(await versionFiles()).toHaveLength(1)
+    expect(await blobFiles()).toHaveLength(1)
   })
 
   it('ignores a legacy layout without reading it', async () => {
@@ -329,20 +378,24 @@ describe('load and retention', () => {
     const file = await touch('a.txt', 'one')
     expect((await store.captureFirstTouch(sessionId, file)).recorded).toBe(true)
     const sessionDir = join(storeRoot, sessionId)
-    const versionsDir = join(sessionDir, 'versions')
-    const orphan = join(versionsDir, `${'0'.repeat(16)}@v99`)
-    const versionTmp = join(versionsDir, 'crashed.tmp')
-    const checkpointTmp = join(sessionDir, 'checkpoints', 'crashed.json.tmp')
+    const blobsDir = join(sessionDir, 'blobs')
+    const orphan = join(blobsDir, 'ff', 'f'.repeat(64))
+    const blobTmp = join(blobsDir, 'ab', 'crashed.tmp')
+    const manifestTmp = join(sessionDir, 'manifest.json.tmp')
     const metaTmp = join(sessionDir, 'meta.json.tmp')
-    for (const leftover of [orphan, versionTmp, checkpointTmp, metaTmp]) {
+    const stagingOrphan = join(sessionDir, 'staging', 'stage-999')
+    await mkdir(join(blobsDir, 'ff'), { recursive: true })
+    await mkdir(join(blobsDir, 'ab'), { recursive: true })
+    await mkdir(join(sessionDir, 'staging'), { recursive: true })
+    for (const leftover of [orphan, blobTmp, manifestTmp, metaTmp, stagingOrphan]) {
       await writeFile(leftover, 'crashed', 'utf8')
     }
 
     const reopened = new SnapshotStore(storeRoot)
     const result = await reopened.loadSession(view(['m1']))
     expect(result.warnings).toEqual([])
-    expect(await versionFiles()).toHaveLength(1)
-    for (const leftover of [orphan, versionTmp, checkpointTmp, metaTmp]) {
+    expect(await blobFiles()).toHaveLength(1)
+    for (const leftover of [orphan, blobTmp, manifestTmp, metaTmp, stagingOrphan]) {
       await expect(stat(leftover)).rejects.toThrow()
     }
   })
@@ -355,7 +408,7 @@ describe('load and retention', () => {
     await checkpoint(['m1'])
     await expect(stat(join(legacy, 'call.json'))).resolves.toBeDefined()
     await expect(stat(join(storeRoot, sessionId, 'meta.json'))).resolves.toBeDefined()
-    await expect(stat(join(storeRoot, sessionId, 'checkpoints'))).resolves.toBeDefined()
+    await expect(stat(join(storeRoot, sessionId, 'blobs'))).resolves.toBeDefined()
   })
 
   it('treats a different session id as an empty store', async () => {
@@ -369,46 +422,53 @@ describe('load and retention', () => {
 
   it('discards a lower store format with a store-specific warning', async () => {
     const dir = join(storeRoot, sessionId)
-    await mkdir(dir, { recursive: true })
+    await mkdir(join(dir, 'checkpoints'), { recursive: true })
     const meta = join(dir, 'meta.json')
-    await writeFile(meta, JSON.stringify({ store: 2, sessionFormat: 4 }), 'utf8')
+    await writeFile(meta, JSON.stringify({ store: 3, sessionFormat: 4 }), 'utf8')
+    await writeFile(join(dir, 'checkpoints', 'm1.json'), '{}', 'utf8')
     const result = await store.loadSession(view(['m1']))
-    expect(result.warnings).toContainEqual({ code: 'store-format-unsupported', subject: sessionId, detail: '2' })
+    expect(result.warnings).toContainEqual({ code: 'store-format-unsupported', subject: sessionId, detail: '3' })
+    // The discard must physically remove the old meta, or the version gate
+    // would keep rejecting the fresh v4 storage forever (deadlock regression).
     await expect(stat(meta)).rejects.toThrow()
-    await checkpoint(['m1'])
-    expect(await readCheckpoint('m1')).toBeDefined()
+    await expect(stat(join(dir, 'checkpoints'))).rejects.toThrow()
+    expect(await store.readStoreVersion(sessionId)).toBeNull()
+    const reopened = new SnapshotStore(storeRoot)
+    expect((await reopened.loadSession(view(['m1']))).warnings).toEqual([])
   })
 
   it('discards only the new storage when the session format changed', async () => {
-    await store.loadSession(view(['m1']))
-    await checkpoint(['m1'])
-    const legacy = join(storeRoot, sessionId, '7')
+    const dir = join(storeRoot, sessionId)
+    const legacy = join(dir, '7')
     await mkdir(legacy, { recursive: true })
     await writeFile(join(legacy, 'old.json'), '{}', 'utf8')
-    const metaPath = join(storeRoot, sessionId, 'meta.json')
-    await writeFile(metaPath, JSON.stringify({ store: 3, sessionFormat: 3 }), 'utf8')
+    await writeFile(join(dir, 'meta.json'), JSON.stringify({ store: 4, sessionFormat: 3 }), 'utf8')
+    await writeFile(join(dir, 'manifest.json'), '{"store":4,"checkpoints":[]}', 'utf8')
+    await mkdir(join(dir, 'blobs', 'ab'), { recursive: true })
+    await writeFile(join(dir, 'blobs', 'ab', 'c'.repeat(64)), 'x', 'utf8')
+    await mkdir(join(dir, 'staging'), { recursive: true })
 
-    const reopened = new SnapshotStore(storeRoot)
-    const result = await reopened.loadSession(view(['m1'], 4))
+    const result = await store.loadSession(view(['m1'], 4))
     expect(result.warnings).toContainEqual({ code: 'session-format-mismatch', subject: sessionId, detail: '4 vs 3' })
-    await expect(stat(join(storeRoot, sessionId, 'checkpoints'))).rejects.toThrow()
-    await expect(stat(join(storeRoot, sessionId, 'versions'))).rejects.toThrow()
+    await expect(stat(join(dir, 'meta.json'))).rejects.toThrow()
+    await expect(stat(join(dir, 'manifest.json'))).rejects.toThrow()
+    await expect(stat(join(dir, 'blobs'))).rejects.toThrow()
+    await expect(stat(join(dir, 'staging'))).rejects.toThrow()
     await expect(stat(join(legacy, 'old.json'))).resolves.toBeDefined()
-    expect(await reopened.restoreAfter(sessionId, 'm1')).toMatchObject({ noCheckpoint: true })
+    expect(await store.restoreAfter(sessionId, 'm1')).toMatchObject({ noCheckpoint: true })
   })
 })
 
 describe('fail-closed metadata', () => {
   it('refuses reads and writes from a newer store', async () => {
+    const dir = join(storeRoot, sessionId)
+    await mkdir(dir, { recursive: true })
+    await writeFile(join(dir, 'meta.json'), JSON.stringify({ store: 5, sessionFormat: 4 }), 'utf8')
     await store.loadSession(view(['m1']))
-    await checkpoint(['m1'])
-    await writeFile(join(storeRoot, sessionId, 'meta.json'), JSON.stringify({ store: 4, sessionFormat: 4 }), 'utf8')
-    const reopened = new SnapshotStore(storeRoot)
-    await reopened.loadSession(view(['m1']))
-    expect(await reopened.readStoreVersion(sessionId)).toBe(4)
-    await expect(reopened.createCheckpoints(sessionId, 4, ['m2'])).rejects.toMatchObject({ code: STORE_VERSION_UNSUPPORTED })
-    await expect(reopened.restoreAfter(sessionId, 'm1')).rejects.toBeInstanceOf(UnknownStoreVersionError)
-    await expect(reopened.preview(sessionId, 'm1')).rejects.toBeInstanceOf(UnknownStoreVersionError)
+    expect(await store.readStoreVersion(sessionId)).toBe(5)
+    await expect(store.createCheckpoints(sessionId, 4, ['m2'])).rejects.toMatchObject({ code: STORE_VERSION_UNSUPPORTED })
+    await expect(store.restoreAfter(sessionId, 'm1')).rejects.toBeInstanceOf(UnknownStoreVersionError)
+    await expect(store.preview(sessionId, 'm1')).rejects.toBeInstanceOf(UnknownStoreVersionError)
   })
 
   it('recognizes the unsupported-version failure by shape, not class identity', () => {
@@ -418,37 +478,27 @@ describe('fail-closed metadata', () => {
   })
 
   it('discards new storage when meta is corrupt but leaves legacy members', async () => {
-    await store.loadSession(view(['m1']))
-    await checkpoint(['m1'])
-    const legacy = join(storeRoot, sessionId, 'rescue')
+    const dir = join(storeRoot, sessionId)
+    const legacy = join(dir, 'rescue')
     await mkdir(legacy, { recursive: true })
-    await writeFile(join(storeRoot, sessionId, 'meta.json'), '{', 'utf8')
-    const reopened = new SnapshotStore(storeRoot)
-    const result = await reopened.loadSession(view(['m1']))
+    await writeFile(join(dir, 'meta.json'), '{', 'utf8')
+    await writeFile(join(dir, 'manifest.json'), '{"store":4,"checkpoints":[]}', 'utf8')
+    await mkdir(join(dir, 'blobs', 'ab'), { recursive: true })
+    await writeFile(join(dir, 'blobs', 'ab', 'c'.repeat(64)), 'x', 'utf8')
+
+    const result = await store.loadSession(view(['m1']))
     expect(result.warnings).toContainEqual({ code: 'meta-corrupt', subject: sessionId })
-    await expect(stat(join(storeRoot, sessionId, 'checkpoints'))).rejects.toThrow()
+    await expect(stat(join(dir, 'manifest.json'))).rejects.toThrow()
+    await expect(stat(join(dir, 'blobs'))).rejects.toThrow()
     await expect(stat(legacy)).resolves.toBeDefined()
   })
 })
 
-describe('unavailable native platform', () => {
-  it('degrades to an empty store instead of throwing', async () => {
-    const platform = Object.getOwnPropertyDescriptor(process, 'platform')!
-    Object.defineProperty(process, 'platform', { ...platform, value: 'aix' })
-    try {
-      const unavailable = new SnapshotStore(storeRoot)
-      expect(unavailable.available).toBe(false)
-      expect(unavailable.unavailableReason).toMatch(/not available/)
-      expect(unavailable.isLoaded(sessionId)).toBe(false)
-      await expect(unavailable.loadSession(view(['m1']))).resolves.toEqual({ warnings: [] })
-      await expect(unavailable.createCheckpoints(sessionId, 4, ['m1'])).resolves.toEqual({ warnings: [] })
-      await expect(unavailable.captureFirstTouch(sessionId, join(ws, 'any.txt'))).resolves.toEqual({ recorded: false, warnings: [] })
-      await expect(unavailable.preview(sessionId, 'm1')).resolves.toEqual({ files: [], skipped: [], noCheckpoint: true })
-      await expect(unavailable.restoreAfter(sessionId, 'm1')).resolves.toMatchObject({ restored: [], deleted: [], skipped: [], failed: [], noCheckpoint: true })
-      await expect(unavailable.exists(join(ws, 'any.txt'))).resolves.toBe(false)
-      await expect(unavailable.readStoreVersion(sessionId)).resolves.toBeNull()
-    } finally {
-      Object.defineProperty(process, 'platform', platform)
-    }
+describe('the pure-TypeScript store has no native availability gate', () => {
+  it('loads and creates checkpoints with no addon present', async () => {
+    const result = await store.loadSession(view(['m1']))
+    expect(result.warnings).toEqual([])
+    expect(store.isLoaded(sessionId)).toBe(true)
+    await checkpoint(['m1'])
   })
 })

@@ -10,7 +10,7 @@
  * @module tests/lifecycle-roundtrip
  */
 import { existsSync } from 'node:fs'
-import { mkdtemp, mkdir, readFile, readdir, rm, utimes, writeFile } from 'node:fs/promises'
+import { mkdtemp, mkdir, readFile, rm, utimes, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -124,9 +124,10 @@ afterEach(async () => {
 
 /** Read one session's checkpoint manifests. */
 async function readCheckpoints(session: Session): Promise<Record<string, unknown>[]> {
-  const dir = join(snapRoot, session.id, 'checkpoints')
-  const names = (await readdir(dir).catch(() => [] as string[])).filter(name => name.endsWith('.json')).sort()
-  return await Promise.all(names.map(async name => JSON.parse(await readFile(join(dir, name), 'utf8')) as Record<string, unknown>))
+  const raw = await readFile(join(snapRoot, session.id, 'manifest.json'), 'utf8').catch(() => '')
+  if (!raw) return []
+  const manifest = JSON.parse(raw) as { checkpoints?: Record<string, unknown>[] }
+  return manifest.checkpoints ?? []
 }
 
 /** Drive the plugin's pre-step listener as the agent loop would. */
@@ -376,13 +377,17 @@ describe('live disable → enable round trip', () => {
     // that check waits for the next mount, then is swept.
     const seedStale = async (sessionId: string): Promise<string> => {
       const dir = join(snapRoot, sessionId)
-      const checkpoints = join(dir, 'checkpoints')
-      await mkdir(checkpoints, { recursive: true })
-      const file = join(checkpoints, 'm1.json')
-      await writeFile(file, '{}', 'utf8')
+      const blobs = join(dir, 'blobs', 'ab')
+      await mkdir(blobs, { recursive: true })
+      const manifest = join(dir, 'manifest.json')
+      await writeFile(manifest, '{"store":4,"sessionFormat":4,"checkpoints":[]}', 'utf8')
+      const blob = join(blobs, 'cd'.repeat(32))
+      await writeFile(blob, '{}', 'utf8')
       const t = new Date(Date.now() - 40 * 86_400_000)
-      await utimes(file, t, t)
-      await utimes(checkpoints, t, t)
+      await utimes(blob, t, t)
+      await utimes(blobs, t, t)
+      await utimes(join(dir, 'blobs'), t, t)
+      await utimes(manifest, t, t)
       await utimes(dir, t, t)
       return dir
     }

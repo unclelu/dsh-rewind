@@ -2,9 +2,9 @@
  * Checkpoint store facade — the only module the host half imports.
  *
  * The store is a host-free unit: it works on plain session ids, message ids,
- * paths and the per-file cap. The implementation is the Rust Node-API core
- * under `native/store/`, loaded through `rust.ts`; the host shell owns DSH
- * session semantics, path roots and policy, and hands them in as arguments.
+ * paths and the per-file cap. The implementation is the pure-TypeScript
+ * engine in `store.ts` (v4 layout); the host shell owns DSH session
+ * semantics, path roots and policy, and hands them in as arguments.
  *
  * @module dsh-rewind/store
  */
@@ -15,7 +15,7 @@ export {
   UnknownStoreVersionError,
   isUnknownStoreVersionError,
 } from './contract.ts'
-export { SnapshotStore } from './rust.ts'
+export { SnapshotStore } from './store.ts'
 export type {
   Checkpoint,
   FileImpact,

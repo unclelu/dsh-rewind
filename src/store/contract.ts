@@ -48,7 +48,7 @@ export function isUnknownStoreVersionError(error: unknown): error is UnknownStor
 export interface FileState {
   /** Per-path version, monotonic and never reused, including `null` states. */
   readonly v: number
-  /** Version file name (`<hash>@v<N>`), or `null` when the file did not exist. */
+  /** Content-addressed blob name (64-char lowercase sha256 hex), or `null` when the file did not exist. */
   readonly blob: string | null
   /** Content size; present exactly when `blob` is non-null. */
   readonly size?: number
@@ -56,11 +56,12 @@ export interface FileState {
   readonly mode?: number
   /** Parent-directory realpath captured at capture time (location pin). */
   readonly parent?: string
+  /** Live file mtime (epoch ms) at capture time; drives the stat fast path. */
+  readonly mtimeMs?: number
 }
 
-/** One user message's dense file-state manifest. */
+/** One user message's dense file-state manifest entry (v4 manifest item). */
 export interface Checkpoint {
-  readonly store: 3
   readonly messageId: string
   /** Monotonic epoch-ms order key. */
   readonly time: number

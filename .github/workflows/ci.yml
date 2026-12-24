@@ -31,14 +31,6 @@ jobs:
       - name: Verify CI platform matrix
         run: node scripts/verify-ci-platforms.mjs
 
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy, rustfmt
-
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: native/store
-
       - run: npm ci --no-audit --no-fund
       - run: npm run check
 
@@ -72,14 +64,7 @@ jobs:
       - name: Verify CI platform matrix
         run: node scripts/verify-ci-platforms.mjs
 
-      - uses: dtolnay/rust-toolchain@stable
-
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: native/store
-
       - run: npm ci --no-audit --no-fund
-      - run: npm run build:native
       - run: npm run build
       - run: npm test
       - run: npm run verify:host

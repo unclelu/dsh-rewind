@@ -57,16 +57,16 @@ describe('store boundary', () => {
     expect(violations).toEqual([])
   })
 
-  it('native store crate stays independent of the host and DSH packages', async () => {
-    const crateDir = join(root, 'native', 'store')
-    const files = [
-      join(crateDir, 'Cargo.toml'),
-      join(crateDir, 'build.rs'),
-      ...(await readdir(join(crateDir, 'src'))).filter(name => name.endsWith('.rs')).map(name => join(crateDir, 'src', name)),
-    ]
-    for (const file of files) {
-      const source = await readFile(file, 'utf8')
-      expect(source, file).not.toMatch(/@deepseek-ai|\bcordis\b|deepseek[-_]harness|\bdsh-(?:agent|client|session|settings|tools)\b/i)
+  it('store modules import only allowlisted node builtins', async () => {
+    const allowed = new Set(['node:fs', 'node:fs/promises', 'node:path', 'node:crypto', 'node:stream', 'node:stream/promises'])
+    const violations: string[] = []
+    for (const file of await sources(storeDir)) {
+      for (const specifier of importSpecifiers(await readFile(file, 'utf8'))) {
+        if (specifier.startsWith('node:') && !allowed.has(specifier)) {
+          violations.push(`${file.slice(srcDir.length + 1)}: ${specifier}`)
+        }
+      }
     }
+    expect(violations).toEqual([])
   })
 })

@@ -202,8 +202,8 @@ const check = (name, ok, detail) => {
   check('second user message was admitted', (await session.readEvents()).filter(event => event.type === 'user/message').length === 2, 'missing second message')
   await writeFile(file, 'external', 'utf8')
 
-  const checkpoints = await (await import('node:fs/promises')).readdir(join(snapRoot, session.id, 'checkpoints'))
-  check('one checkpoint per user message', checkpoints.filter(name => name.endsWith('.json')).length === 2, checkpoints.join(','))
+  const manifest = JSON.parse(await readFile(join(snapRoot, session.id, 'manifest.json'), 'utf8'))
+  check('one checkpoint per user message', Array.isArray(manifest.checkpoints) && manifest.checkpoints.length === 2, JSON.stringify(manifest.checkpoints?.length))
   const preview = await previewOf(session, first.seq)
   check('preview reports the tracked restore', preview.ok === true && hasFile(preview, file, 'restore'), JSON.stringify(preview))
   check('preview sees the current over-cap state as skipped only when over cap',
