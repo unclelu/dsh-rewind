@@ -15,16 +15,15 @@ name: Publish to npm
 #     - Environment: leave empty         (this workflow has no `environment`
 #       block, so the OIDC subject carries the ref; the verified combination)
 #     - Allowed actions: npm publish     (required since 2026-05-20)
-# From then on, push a `v<version>` tag (or run this workflow manually) and
-# the publish below runs with OIDC credentials only.
+# This fork never publishes on a tag push (see the README fork note); run
+# this workflow manually if a publish is ever wanted. Note the trusted
+# publisher above still names the upstream repository, so a fork publish
+# also needs the npm-side configuration pointed at this repo first.
 #
 # Requires npm >= 11.5.1: Node 24 ships it natively (Node 22's npm 10.x
 # cannot self-upgrade reliably), so this job pins Node 24.
 
 on:
-  push:
-    tags:
-      - 'v*.*.*'
   workflow_dispatch:
 
 permissions:
