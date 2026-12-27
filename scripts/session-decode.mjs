@@ -74,7 +74,7 @@ function scanFrames(buf) {
 }
 
 /** Decompress every complete frame in one file's bytes; returns full plaintext. */
-export async function decodeBuffer(data) {
+async function decodeBuffer(data) {
   const { frames } = scanFrames(data)
   const parts = []
   for (const f of frames) parts.push(await zd(data.subarray(f.start, f.end)))
@@ -82,7 +82,7 @@ export async function decodeBuffer(data) {
 }
 
 /** Decompress a file path; returns { text, bytes, frames, tornStart }. */
-export async function decodeFile(file) {
+async function decodeFile(file) {
   const data = await readFile(file)
   const { frames, tornStart } = scanFrames(data)
   const parts = []

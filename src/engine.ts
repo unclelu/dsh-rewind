@@ -186,21 +186,17 @@ export async function ensureStoreSession(
 const QUIESCE_TIMEOUT_MS = 5_000
 
 /**
- * Wait until an agent reaches idle (a running turn stops), or the deadline/abort
+ * Wait until an agent reaches idle (a running turn stops), or the deadline
  * hits. Uses the agent's own `whenIdle()` — the loop's activity promise — so a
  * `maintenance` phase, which reads `idle` in `status`, is still followed.
  */
-export async function waitForAgentIdle(agent: Agent, signal: AbortSignal | undefined, timeoutMs = QUIESCE_TIMEOUT_MS): Promise<boolean> {
-  if (signal?.aborted === true) return false
+export async function waitForAgentIdle(agent: Agent, timeoutMs = QUIESCE_TIMEOUT_MS): Promise<boolean> {
   let timer: ReturnType<typeof setTimeout> | undefined
-  let onAbort: (() => void) | undefined
   try {
     await Promise.race([
       agent.whenIdle(),
       new Promise<never>((_resolve, reject) => {
         timer = setTimeout(() => reject(new Error('rewind idle wait timed out')), timeoutMs)
-        onAbort = () => reject(new Error('rewind idle wait aborted'))
-        signal?.addEventListener('abort', onAbort, { once: true })
       }),
     ])
     return true
@@ -208,7 +204,6 @@ export async function waitForAgentIdle(agent: Agent, signal: AbortSignal | undef
     return false
   } finally {
     if (timer !== undefined) clearTimeout(timer)
-    if (onAbort !== undefined) signal?.removeEventListener('abort', onAbort)
   }
 }
 
@@ -320,7 +315,6 @@ export class RewindEngine {
     readonly seq: number
     readonly headSeq: number
     readonly mode: RewindMode
-    readonly signal?: AbortSignal
   }): Promise<EngineResult<CommitValue>> {
     const { agent, mode } = input
     const session = agent.session
@@ -345,6 +339,10 @@ export class RewindEngine {
           // before.
           const events = await readLog(session)
           const plan = planOf(events, session, input.seq)
+          // Ensure before the refusal so a store failure surfaces as `internal`
+          // ahead of any effect; the ensure inside `commitFiles` stays as the
+          // idempotent backstop.
+          await ensureStoreSession(this.deps.store, session, this.log)
           if (agent.status !== 'idle') {
             throw new EngineFailureError('turn-running', 'the turn is still running')
           }
@@ -353,15 +351,18 @@ export class RewindEngine {
             value: { files: await this.commitFiles(session, targetMessageIdOf(events, plan.targetSeq)) },
           }
         }
+        // In `both` mode the store ensure must succeed before the running
+        // turn is cancelled (irreversible) or any write happens, so a store
+        // failure surfaces as `internal` ahead of any effect — never a
+        // cancelled turn with no rewind behind it. Conversation-only commits
+        // intentionally keep no store dependency.
+        if (mode === 'both') await ensureStoreSession(this.deps.store, session, this.log)
         if (agent.status !== 'idle') {
           agent.cancel({ kind: 'user' }, { keepInbox: true })
-          const stopped = await waitForAgentIdle(agent, input.signal)
+          const stopped = await waitForAgentIdle(agent)
           if (!stopped) {
             throw new EngineFailureError('turn-running', 'the running turn did not stop in time')
           }
-        }
-        if (input.signal?.aborted === true) {
-          throw new EngineFailureError('turn-running', 'the commit was cancelled')
         }
         // Plan after quiescence: a tool result appended while the turn stopped
         // belongs to the withdrawn surface and must be inside the marker range.
@@ -392,6 +393,11 @@ export class RewindEngine {
 
   /** Resolve one seq to its human user message, or `target-missing`. */
   private async targetEventOf(session: Session, seq: number): Promise<void> {
+    if (!Number.isSafeInteger(seq) || seq < 0 || seq >= Number.MAX_SAFE_INTEGER) {
+      // The last clause keeps `seq + 1` below inside the safe-integer range
+      // `SessionLogOffset` accepts; at the boundary the window itself is illegal.
+      throw new EngineFailureError('target-missing', `no human user message at seq ${seq}`)
+    }
     // A one-event window: the pre-reservation check never needs the whole log.
     const [event] = await session.readEvents(SessionLogOffset(seq), SessionLogOffset(seq + 1))
     if (event === undefined || !isHumanUserMessageEvent(event)) {
@@ -455,6 +461,9 @@ export class RewindEngine {
     if (error instanceof EngineFailureError) {
       return { ok: false, code: error.code, message: error.message }
     }
-    return { ok: false, code: 'internal', message: error instanceof Error ? error.message : String(error) }
+    // Unexpected faults keep their original text in the log only; the contract
+    // surface carries the fixed `internal error` text, matching the route guard.
+    this.log(`[dsh-rewind] internal failure: ${error instanceof Error ? error.message : String(error)}`)
+    return { ok: false, code: 'internal', message: 'internal error' }
   }
 }

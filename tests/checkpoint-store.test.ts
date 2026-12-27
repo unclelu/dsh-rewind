@@ -6,8 +6,34 @@
 import { link, mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, utimes, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { STORE_VERSION_UNSUPPORTED, SnapshotStore, UnknownStoreVersionError, isUnknownStoreVersionError, type Checkpoint, type StoreSession } from '../src/store/index.ts'
+
+// Directional failure injection: when armed, `rm` rejects for paths ending
+// in `targetSuffix`, decrementing `failuresLeft` per refusal; `copyFile`
+// rejects while `copySuffix` matches the destination. Everything else
+// delegates to the real implementation.
+const rmControl = vi.hoisted(() => ({ failuresLeft: 0, targetSuffix: '' }))
+const copyControl = vi.hoisted(() => ({ destSuffix: '' }))
+vi.mock('node:fs/promises', async importOriginal => {
+  const actual = await importOriginal<typeof import('node:fs/promises')>()
+  return {
+    ...actual,
+    rm: async (path: string, options?: Parameters<typeof actual.rm>[1]) => {
+      if (rmControl.failuresLeft > 0 && String(path).endsWith(rmControl.targetSuffix)) {
+        rmControl.failuresLeft--
+        throw new Error('simulated rm failure')
+      }
+      return actual.rm(path, options)
+    },
+    copyFile: async (src: string, dest: string, mode?: Parameters<typeof actual.copyFile>[2]) => {
+      if (copyControl.destSuffix !== '' && String(dest).endsWith(copyControl.destSuffix)) {
+        throw new Error('simulated copy failure')
+      }
+      return actual.copyFile(src, dest, mode)
+    },
+  }
+})
 
 let root: string
 let ws: string
@@ -73,6 +99,9 @@ async function stagingFiles(): Promise<string[]> {
 }
 
 beforeEach(async () => {
+  rmControl.failuresLeft = 0
+  rmControl.targetSuffix = ''
+  copyControl.destSuffix = ''
   root = await mkdtemp(join(tmpdir(), 'dsh-rewind-checkpoint-'))
   ws = join(root, 'ws')
   storeRoot = join(root, 'store')
@@ -310,6 +339,43 @@ describe('checkpoint creation', () => {
   })
 })
 
+describe('restore outcome ordering', () => {
+  it('sorts skipped and failed by path across plan- and execution-time entries', async () => {
+    store = new SnapshotStore(storeRoot, { maxFileBytes: 4 })
+    await store.loadSession(view(['m1', 'm2']))
+    await checkpoint(['m1'])
+    const execFail = await touch('a-fail-exec.txt', 'a1')
+    const planFail = await touch('m-fail-plan.txt', 'b1')
+    const planSkip = await touch('z-skip.txt', 'c1')
+    const earlySkip = await touch('b-skip.txt', 'd1')
+    for (const file of [execFail, planFail, planSkip]) {
+      expect((await store.captureFirstTouch(sessionId, file)).recorded).toBe(true)
+    }
+    // Captured last, so manifest order collects it after z-skip; only the
+    // sort can put b-skip first.
+    expect((await store.captureFirstTouch(sessionId, earlySkip)).recorded).toBe(true)
+    await checkpoint(['m2'])
+    // Live state at restore time: the exec-fail and plan-fail files differ
+    // from their rows; the plan-skip file exceeds the cap.
+    await writeFile(execFail, 'new!')
+    await writeFile(planFail, 'new!')
+    await writeFile(planSkip, 'too large')
+    await writeFile(earlySkip, 'too large')
+    // Plan-time failure: the recorded blob for planFail is gone.
+    const blob = (await readCheckpoint('m2')).files[planFail]!.blob!
+    await rm(join(storeRoot, sessionId, 'blobs', blob.slice(0, 2), blob))
+    // Execution-time failure: the restore copy onto execFail always refuses.
+    copyControl.destSuffix = 'a-fail-exec.txt.dsh-rewind.tmp'
+
+    const outcome = await store.restoreAfter(sessionId, 'm1')
+    expect(outcome.skipped).toEqual([
+      { path: earlySkip, reason: 'oversized' },
+      { path: planSkip, reason: 'oversized' },
+    ])
+    expect(outcome.failed.map(entry => entry.path)).toEqual([execFail, planFail])
+  })
+})
+
 describe('load and retention', () => {
   it('drops manifests whose message is no longer in the session log', async () => {
     await store.loadSession(view(['m1', 'm2']))
@@ -491,6 +557,41 @@ describe('fail-closed metadata', () => {
     await expect(stat(join(dir, 'manifest.json'))).rejects.toThrow()
     await expect(stat(join(dir, 'blobs'))).rejects.toThrow()
     await expect(stat(legacy)).resolves.toBeDefined()
+  })
+
+  it('propagates a discard failure and converges on retry', async () => {
+    const dir = join(storeRoot, sessionId)
+    await mkdir(dir, { recursive: true })
+    await writeFile(join(dir, 'meta.json'), '{', 'utf8')
+    await writeFile(join(dir, 'manifest.json'), '{"store":4,"checkpoints":[]}', 'utf8')
+    rmControl.targetSuffix = 'meta.json'
+    rmControl.failuresLeft = 1
+    await expect(store.loadSession(view(['m1']))).rejects.toThrow('simulated rm failure')
+    expect(store.isLoaded(sessionId)).toBe(false)
+    const result = await store.loadSession(view(['m1']))
+    expect(result.warnings).toContainEqual({ code: 'meta-corrupt', subject: sessionId })
+    expect(store.isLoaded(sessionId)).toBe(true)
+    await expect(stat(join(dir, 'meta.json'))).rejects.toThrow()
+  })
+
+  it('propagates a discard failure on the meta-missing branch', async () => {
+    const dir = join(storeRoot, sessionId)
+    await mkdir(dir, { recursive: true })
+    await writeFile(join(dir, 'manifest.json'), '{"store":4,"checkpoints":[]}', 'utf8')
+    rmControl.targetSuffix = 'manifest.json'
+    rmControl.failuresLeft = 1
+    await expect(store.loadSession(view(['m1']))).rejects.toThrow('simulated rm failure')
+    expect(store.isLoaded(sessionId)).toBe(false)
+  })
+
+  it('propagates a discard failure when meta is structurally invalid', async () => {
+    const dir = join(storeRoot, sessionId)
+    await mkdir(dir, { recursive: true })
+    await writeFile(join(dir, 'meta.json'), '{"store":"v4","sessionFormat":4}', 'utf8')
+    rmControl.targetSuffix = 'meta.json'
+    rmControl.failuresLeft = 1
+    await expect(store.loadSession(view(['m1']))).rejects.toThrow('simulated rm failure')
+    expect(store.isLoaded(sessionId)).toBe(false)
   })
 })
 

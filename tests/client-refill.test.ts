@@ -82,7 +82,6 @@ function hintText(): string | null {
 async function run(overrides: {
   seq?: number
   mode?: 'conversation' | 'both'
-  mainView?: boolean
   setComposerText?: (sessionId: string, text: string) => boolean
   restoreImages?: (sessionId: string, images: readonly { attachmentId: string }[]) => Promise<void>
   failureText?: (code: string) => string
@@ -91,7 +90,6 @@ async function run(overrides: {
     fakeSession(),
     overrides.seq ?? 5,
     overrides.mode ?? 'conversation',
-    () => overrides.mainView ?? true,
     overrides.setComposerText ?? vi.fn(() => true),
     overrides.restoreImages,
     overrides.failureText ?? (code => `E:${code}`),
@@ -156,12 +154,15 @@ describe('runRewindAndFill', () => {
     expect(setText).toHaveBeenCalledWith('s1', TEXT)
   })
 
-  it('does not refill after the user switched sessions', async () => {
+  it('refills the origin session composer even when it is not in the main view', async () => {
+    // Side sessions are not retained by the main view; the refill targets the
+    // session the rewind happened in by construction, so retention must not
+    // gate it.
     composer()
     stubContract({})
     const setText = vi.fn(() => true)
-    await run({ mainView: false, setComposerText: setText })
-    expect(setText).not.toHaveBeenCalled()
+    await run({ setComposerText: setText })
+    expect(setText).toHaveBeenCalledWith('s1', TEXT)
   })
 
   it('shows the localized commit failure and leaves the composer alone', async () => {

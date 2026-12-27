@@ -144,21 +144,98 @@ describe('package layout', () => {
   it('declares the adapted DSH range on the peer tuple', () => {
     // release.md: since DSH 0.2.1-alpha.4 `engines.dsh` is the sole admission
     // criterion, so it declares the whole range — the floor on the peer tuple
-    // plus that tuple's next caret line as an exclusive bound. Both sides are
-    // read from the manifest, so the assertion survives a DSH line change
-    // without an edit here.
-    const tuples = Object.entries(pkg.peerDependencies ?? {})
+    // plus that tuple's next caret line as an exclusive bound. The comparison
+    // is prerelease-aware (an alpha floor with rc devDependencies is drift,
+    // even when the numeric tuple matches), and both sides are read from the
+    // manifest, so the assertion survives a DSH line change without an edit.
+    const floorOf = (range: string): string | undefined =>
+      /^>=(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?) <\d+\.\d+\.\d+-0$/.exec(range)?.[1]
+    const floors = Object.entries(pkg.peerDependencies ?? {})
       .filter(([name]) => name.startsWith('@deepseek-ai/dsh-'))
-      .map(([, peerRange]) => /\d+\.\d+\.\d+/.exec(peerRange)?.[0])
-    expect(new Set(tuples).size, 'every dsh peer must name one tuple').toBe(1)
-    const tuple = tuples[0]
-    const [major, minor] = (tuple ?? '').split('.')
+      .map(([name, peerRange]) => floorOf(peerRange) ?? `unparsed:${name}:${peerRange}`)
+    expect(new Set(floors).size, 'every dsh peer must name one floor').toBe(1)
+    const floor = floors[0]!
+    const [major, minor] = floor.replace(/-.*$/u, '').split('.')
     const ceiling = major === '0' ? `0.${Number(minor) + 1}.0-0` : `${Number(major) + 1}.0.0-0`
     const declared = pkg.engines?.dsh
-    const parsed = /^>=(\d+\.\d+\.\d+)(?:-[0-9A-Za-z.-]+)? <(\d+\.\d+\.\d+-0)$/.exec(declared ?? '')
+    const parsed = /^>=(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?) <(\d+\.\d+\.\d+-0)$/.exec(declared ?? '')
     expect(parsed, `engines.dsh must bound the peer tuple, found ${String(declared)}`).not.toBeNull()
-    expect(parsed?.[1]).toBe(tuple)
+    expect(parsed?.[1]).toBe(floor)
     expect(parsed?.[2]).toBe(ceiling)
+    // The devDependencies are the verification record: every dsh package must
+    // pin exactly the declared floor, prerelease tag included.
+    for (const [name, specifier] of Object.entries(pkg.devDependencies ?? {})) {
+      if (!name.startsWith('@deepseek-ai/dsh-')) continue
+      expect(specifier, `${name} must pin one exact version`).toMatch(/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/u)
+      expect(specifier, `${name} must pin the declared floor ${floor}`).toBe(floor)
+    }
+  })
+
+  it('declares exactly the frozen peer set', () => {
+    // The peer declaration set is frozen: adding or dropping a peer is a
+    // deliberate manifest change, not drift. (Imports without peers are
+    // intentional and out of scope here.)
+    expect(Object.keys(pkg.peerDependencies ?? {}).sort()).toEqual([
+      '@deepseek-ai/cordis',
+      '@deepseek-ai/dsh-client-connection',
+      '@deepseek-ai/dsh-client-locale',
+      '@deepseek-ai/dsh-client-ui-commands',
+      '@deepseek-ai/dsh-client-ui-plugin-manager',
+      '@deepseek-ai/dsh-client-ui-primitives',
+      '@deepseek-ai/dsh-client-ui-settings',
+      '@deepseek-ai/dsh-client-ui-slots',
+      '@deepseek-ai/dsh-fs',
+      '@deepseek-ai/dsh-home-paths',
+      '@deepseek-ai/dsh-llm',
+      '@deepseek-ai/dsh-session',
+      '@deepseek-ai/dsh-settings',
+      '@deepseek-ai/dsh-tools',
+      '@deepseek-ai/dsh-working-directory',
+      '@deepseek-ai/schemastery',
+    ])
+  })
+
+  it('declares exactly the frozen dsh devDependency set', () => {
+    // The devDependency set is frozen alongside the peer set: adding or
+    // dropping a dsh devDependency is a deliberate manifest change, not
+    // drift. '@deepseek-ai/dsh-client-store' stays because retained
+    // packages' type declarations import its types; every entry must pin
+    // the floor exactly (asserted in the peer-tuple test above).
+    expect(Object.keys(pkg.devDependencies ?? {}).filter(name => name.startsWith('@deepseek-ai/dsh-')).sort()).toEqual([
+      '@deepseek-ai/dsh-agent',
+      '@deepseek-ai/dsh-api-session-controller',
+      '@deepseek-ai/dsh-attachment',
+      '@deepseek-ai/dsh-client-commands',
+      '@deepseek-ai/dsh-client-connection',
+      '@deepseek-ai/dsh-client-locale',
+      '@deepseek-ai/dsh-client-store',
+      '@deepseek-ai/dsh-client-ui-commands',
+      '@deepseek-ai/dsh-client-ui-conversation',
+      '@deepseek-ai/dsh-client-ui-plugin-manager',
+      '@deepseek-ai/dsh-client-ui-primitives',
+      '@deepseek-ai/dsh-client-ui-session',
+      '@deepseek-ai/dsh-client-ui-settings',
+      '@deepseek-ai/dsh-client-ui-slots',
+      '@deepseek-ai/dsh-compaction',
+      '@deepseek-ai/dsh-compaction-image-offload',
+      '@deepseek-ai/dsh-error',
+      '@deepseek-ai/dsh-fs',
+      '@deepseek-ai/dsh-goal',
+      '@deepseek-ai/dsh-home-paths',
+      '@deepseek-ai/dsh-llm',
+      '@deepseek-ai/dsh-scope',
+      '@deepseek-ai/dsh-session',
+      '@deepseek-ai/dsh-session-data',
+      '@deepseek-ai/dsh-session-projection',
+      '@deepseek-ai/dsh-session-stats',
+      '@deepseek-ai/dsh-session-store',
+      '@deepseek-ai/dsh-session-title',
+      '@deepseek-ai/dsh-settings',
+      '@deepseek-ai/dsh-token-meter',
+      '@deepseek-ai/dsh-tools',
+      '@deepseek-ai/dsh-typert-protocol',
+      '@deepseek-ai/dsh-working-directory',
+    ])
   })
 
   it('keeps the verified cordis family on the peer line and above its floor', () => {
@@ -168,6 +245,10 @@ describe('package layout', () => {
     // the line and the floor, not semver inclusion.
     const numeric = (version: string): number[] =>
       version.replace(/^\^/u, '').split('-')[0]!.split('.').map(Number)
+    // The verified floors are pinned as literal strings: they move only with
+    // a deliberate re-verification, never as silent drift.
+    expect(pkg.peerDependencies?.['@deepseek-ai/cordis']).toBe('^4.3.0')
+    expect(pkg.peerDependencies?.['@deepseek-ai/schemastery']).toBe('^3.21.0')
     for (const name of ['@deepseek-ai/cordis', '@deepseek-ai/schemastery']) {
       const peer = pkg.peerDependencies?.[name]
       const dev = pkg.devDependencies?.[name]

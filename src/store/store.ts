@@ -402,6 +402,10 @@ export class SnapshotStore {
           failed.push({ path, message: errorMessage(error) })
         }
       }
+      // Plan-level entries arrive sorted; execution-time appends above do
+      // not, so re-sort both lists into the contract's path order.
+      skipped.sort((a, b) => compareUtf8(a.path, b.path))
+      failed.sort((a, b) => compareUtf8(a.path, b.path))
       return { restored, deleted, skipped, failed, noCheckpoint: false }
     })
   }
@@ -677,15 +681,16 @@ export class SnapshotStore {
     }
   }
 
-  /** Delete storage entries; failures are swallowed (best-effort discard). */
+  /**
+   * Delete storage entries; the first failure propagates so a half-deleted
+   * store can never be mistaken for a clean load. A retry resumes from the
+   * leftover state (the meta entry leads `DISCARD_NAMES`), so transient
+   * failures converge on the next load.
+   */
   private async discardStorage(sessionId: string, names: readonly string[]): Promise<void> {
     const dir = this.sessionDir(sessionId)
     for (const name of names) {
-      try {
-        await removePathForce(join(dir, name), true)
-      } catch {
-        // best effort, mirroring the Rust core's `let _ =`
-      }
+      await removePathForce(join(dir, name), true)
     }
   }
 

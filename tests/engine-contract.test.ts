@@ -20,9 +20,11 @@ import type { ContentBlock, UserMessage } from '@deepseek-ai/dsh-llm'
 import { SessionId, type Session, type SessionSeq } from '@deepseek-ai/dsh-session'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { apply } from '../src/index.ts'
+import { RewindEngine } from '../src/engine.ts'
+import type { SnapshotStore } from '../src/store/index.ts'
 import { REWIND_MARKER_SOURCE } from '../src/rewind.ts'
 import { rewindMarkerDefinition } from '../src/client/marker-node.ts'
-import { newSession, testConfig } from './helpers.ts'
+import { appendTurn, newSession, testConfig } from './helpers.ts'
 
 const CAP_BYTES = 1024
 const V1 = '/api/dsh-rewind/v1'
@@ -306,6 +308,12 @@ function hasMarker(session: Session): boolean {
 function errorCode(result: Record<string, unknown>): unknown {
   const error = result['error']
   return typeof error === 'object' && error !== null ? (error as Record<string, unknown>)['code'] : undefined
+}
+
+/** Read one response's contract error message. */
+function errorMessage(result: Record<string, unknown>): unknown {
+  const error = result['error']
+  return typeof error === 'object' && error !== null ? (error as Record<string, unknown>)['message'] : undefined
 }
 
 /** Read one response's success value. */
@@ -775,6 +783,78 @@ describe('v1 commit', () => {
   })
 })
 
+describe('commit store-ensure ordering', () => {
+  /** A store whose load always rejects; restore must never be reached. */
+  function failingStore() {
+    return {
+      isLoaded: () => false,
+      loadSession: vi.fn(async (): Promise<never> => { throw new Error('simulated load failure') }),
+      restoreAfter: vi.fn(async (): Promise<never> => { throw new Error('restoreAfter must not be called') }),
+    }
+  }
+
+  /** A two-turn session plus the seq of its first user message. */
+  function turnedSession(id: string) {
+    const session = newSession(SessionId(id))
+    appendTurn(session, 1)
+    appendTurn(session, 2)
+    const first = session.snapshotEvents().find(event => event.type === 'user/message')!
+    return { session, firstSeq: first.seq, headSeq: session.seq - 1 }
+  }
+
+  it('both mode reports internal before any write when the store load fails', async () => {
+    const store = failingStore()
+    const engine = new RewindEngine({ store: store as unknown as SnapshotStore })
+    const { session, firstSeq, headSeq } = turnedSession('ensure-both')
+    const steering = createUserMessage({ content: [{ type: 'text', text: 'steer' }], source: { kind: 'user' } })
+    const control = makeControl(session, 'idle', { steering: [steering] })
+    const before = session.snapshotEvents().length
+    const result = await engine.commit({ agent: control.agent, seq: firstSeq, headSeq, mode: 'both' })
+    expect(result.ok).toBe(false)
+    if (!result.ok) expect(result.code).toBe('internal')
+    expect(session.snapshotEvents()).toHaveLength(before)
+    expect(hasMarker(session)).toBe(false)
+    expect(control.remove).not.toHaveBeenCalled()
+    expect(store.restoreAfter).not.toHaveBeenCalled()
+  })
+
+  it('files mode reports internal before the turn-running refusal when the store load fails', async () => {
+    const store = failingStore()
+    const engine = new RewindEngine({ store: store as unknown as SnapshotStore })
+    const { session, firstSeq, headSeq } = turnedSession('ensure-files')
+    const control = makeControl(session, 'running', { whenIdle: async () => {} })
+    const result = await engine.commit({ agent: control.agent, seq: firstSeq, headSeq, mode: 'files' })
+    expect(result.ok).toBe(false)
+    if (!result.ok) expect(result.code).toBe('internal')
+    expect(store.restoreAfter).not.toHaveBeenCalled()
+  })
+
+  it('both mode reports internal before cancelling a running turn when the store load fails', async () => {
+    const store = failingStore()
+    const engine = new RewindEngine({ store: store as unknown as SnapshotStore })
+    const { session, firstSeq, headSeq } = turnedSession('ensure-both-running')
+    const control = makeControl(session, 'running', { whenIdle: async () => {} })
+    const before = session.snapshotEvents().length
+    const result = await engine.commit({ agent: control.agent, seq: firstSeq, headSeq, mode: 'both' })
+    expect(result.ok).toBe(false)
+    if (!result.ok) expect(result.code).toBe('internal')
+    expect(control.cancel).not.toHaveBeenCalled()
+    expect(session.snapshotEvents()).toHaveLength(before)
+    expect(hasMarker(session)).toBe(false)
+  })
+
+  it('conversation mode keeps no store dependency when the store load fails', async () => {
+    const store = failingStore()
+    const engine = new RewindEngine({ store: store as unknown as SnapshotStore })
+    const { session, firstSeq, headSeq } = turnedSession('ensure-conversation')
+    const control = makeControl(session, 'idle')
+    const result = await engine.commit({ agent: control.agent, seq: firstSeq, headSeq, mode: 'conversation' })
+    expect(result.ok).toBe(true)
+    expect(hasMarker(session)).toBe(true)
+    expect(store.loadSession).not.toHaveBeenCalled()
+  })
+})
+
 describe('apply_patch checkpoint coverage', () => {
   /** Add a later message, then commit a files-only rewind to `seq`. */
   const rewindTo = async (h: Harness, session: Session, seq: number) => {
@@ -942,24 +1022,25 @@ describe('engine idle wait', () => {
     const agent = {
       whenIdle: () => new Promise<void>(() => {}),
     } as unknown as Agent
-    await expect(waitForAgentIdle(agent, undefined, 5)).resolves.toBe(false)
+    await expect(waitForAgentIdle(agent, 5)).resolves.toBe(false)
   })
 
   it('defaults below the client request timeout', async () => {
+    vi.useFakeTimers()
     const timer = vi.spyOn(globalThis, 'setTimeout')
     try {
       const { waitForAgentIdle } = await import('../src/engine.ts')
       const agent = {
         whenIdle: () => new Promise<void>(() => {}),
       } as unknown as Agent
-      const abort = new AbortController()
-      const pending = waitForAgentIdle(agent, abort.signal)
+      const pending = waitForAgentIdle(agent)
       const delay = timer.mock.calls.find(([fn]) => typeof fn === 'function')?.[1]
       expect(delay).toBeLessThan(8_000)
-      abort.abort()
+      await vi.advanceTimersByTimeAsync(8_000)
       await expect(pending).resolves.toBe(false)
     } finally {
       timer.mockRestore()
+      vi.useRealTimers()
     }
   })
 })
@@ -1055,6 +1136,21 @@ describe('v1 error codes', () => {
     }
   })
 
+  it('returns target-missing for illegal seq values', async () => {
+    const h = await harness()
+    const session = h.session('errors-illegal-seq')
+    h.appendUser(session)
+    const negative = await h.commit(session, { seq: -1, headSeq: session.seq - 1, mode: 'conversation' })
+    expect(negative.status).toBe(404)
+    expect(errorCode(negative.result)).toBe('target-missing')
+    const maxSafe = await h.commit(session, { seq: Number.MAX_SAFE_INTEGER, headSeq: session.seq - 1, mode: 'conversation' })
+    expect(maxSafe.status).toBe(404)
+    expect(errorCode(maxSafe.result)).toBe('target-missing')
+    const previewNegative = await h.preview(session, -1)
+    expect(previewNegative.status).toBe(404)
+    expect(errorCode(previewNegative.result)).toBe('target-missing')
+  })
+
   it('returns internal for an unexpected registry fault', async () => {
     const h = await harness()
     const session = h.session('errors-internal')
@@ -1063,5 +1159,123 @@ describe('v1 error codes', () => {
     const { status, result } = await h.preview(session, first.seq)
     expect(status).toBe(500)
     expect(errorCode(result)).toBe('internal')
+    expect(errorMessage(result)).toBe('internal error')
+  })
+
+  it('candidates route returns contract failures for bad requests and unknown sessions', async () => {
+    const h = await harness()
+    const session = h.session('candidates-errors')
+    h.appendUser(session)
+    const post = (init: RequestInit) => h.api('/api/dsh-rewind/candidates', { method: 'POST', ...init })
+
+    const wrongType = await post({ headers: { 'content-type': 'text/plain' }, body: 'x' })
+    expect(wrongType.status).toBe(400)
+    expect(errorCode(wrongType.result)).toBe('bad-request')
+
+    const malformed = await post({ headers: { 'content-type': 'application/json' }, body: '{' })
+    expect(malformed.status).toBe(400)
+    expect(errorCode(malformed.result)).toBe('bad-request')
+
+    const emptyId = await post({ headers: { 'content-type': 'application/json' }, body: JSON.stringify({ sessionId: '' }) })
+    expect(emptyId.status).toBe(400)
+    expect(errorCode(emptyId.result)).toBe('bad-request')
+
+    h.agents.delete(session.id)
+    const unattached = await post({ headers: { 'content-type': 'application/json' }, body: JSON.stringify({ sessionId: session.id }) })
+    expect(unattached.status).toBe(404)
+    expect(errorCode(unattached.result)).toBe('session-not-found')
+    expect(errorMessage(unattached.result)).toBe(`session ${session.id} is not attached`)
+  })
+
+  it('candidates route reports an unavailable registry as sanitized internal', async () => {
+    const h = await harness()
+    const session = h.session('candidates-no-registry')
+    h.appendUser(session)
+    const logged: string[] = []
+    const original = h.ctx.logger.error
+    h.ctx.logger.error = (message: string) => { logged.push(message) }
+    try {
+      h.ctx.set('agents', undefined)
+      const { status, result } = await h.api('/api/dsh-rewind/candidates', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ sessionId: session.id }),
+      })
+      expect(status).toBe(500)
+      expect(errorCode(result)).toBe('internal')
+      expect(errorMessage(result)).toBe('internal error')
+      expect(logged.join('\n')).toContain('agent registry is unavailable')
+    } finally {
+      h.ctx.logger.error = original
+    }
+  })
+
+  it('v1 preview route reports an unavailable registry as sanitized internal', async () => {
+    const h = await harness()
+    const session = h.session('v1-no-registry')
+    h.appendUser(session)
+    const logged: string[] = []
+    const original = h.ctx.logger.error
+    h.ctx.logger.error = (message: string) => { logged.push(message) }
+    try {
+      h.ctx.set('agents', undefined)
+      const { status, result } = await h.api(`${V1}/preview`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ sessionId: session.id, seq: 1 }),
+      })
+      expect(status).toBe(500)
+      expect(errorCode(result)).toBe('internal')
+      expect(errorMessage(result)).toBe('internal error')
+      expect(logged.join('\n')).toContain('agent registry is unavailable')
+    } finally {
+      h.ctx.logger.error = original
+    }
+  })
+
+  it('candidates route sanitizes handler faults but logs the original', async () => {
+    const h = await harness()
+    const session = h.session('candidates-fault')
+    h.appendUser(session)
+    const logged: string[] = []
+    const original = h.ctx.logger.error
+    h.ctx.logger.error = (message: string) => { logged.push(message) }
+    try {
+      ;(session as unknown as { readEvents: () => Promise<never> }).readEvents = async () => {
+        throw new Error('readEvents exploded distinctively')
+      }
+      const { status, result } = await h.api('/api/dsh-rewind/candidates', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ sessionId: session.id }),
+      })
+      expect(status).toBe(500)
+      expect(errorCode(result)).toBe('internal')
+      expect(errorMessage(result)).toBe('internal error')
+      expect(errorMessage(result)).not.toContain('readEvents exploded distinctively')
+      expect(logged.join('\n')).toContain('readEvents exploded distinctively')
+    } finally {
+      h.ctx.logger.error = original
+    }
+  })
+
+  it('engine sanitizes unexpected store faults but logs the original', async () => {
+    const logs: string[] = []
+    const store = {
+      isLoaded: () => true,
+      preview: vi.fn(async (): Promise<never> => { throw new Error('store preview exploded distinctively') }),
+    }
+    const engine = new RewindEngine({ store: store as unknown as SnapshotStore, log: message => { logs.push(message) } })
+    const session = newSession(SessionId('engine-internal'))
+    appendTurn(session, 1)
+    const first = session.snapshotEvents().find(event => event.type === 'user/message')!
+    const result = await engine.preview({ session, seq: first.seq })
+    expect(result.ok).toBe(false)
+    if (!result.ok) {
+      expect(result.code).toBe('internal')
+      expect(result.message).toBe('internal error')
+      expect(result.message).not.toContain('store preview exploded distinctively')
+    }
+    expect(logs.join('\n')).toContain('store preview exploded distinctively')
   })
 })

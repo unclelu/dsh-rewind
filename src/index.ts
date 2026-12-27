@@ -312,44 +312,35 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
-/** JSON envelope of the candidate read. */
-type CandidatesResult =
-  | { readonly ok: true; readonly value: { readonly candidates: unknown } }
-  | { readonly ok: false; readonly error: { readonly code: string; readonly message: string; readonly details: object } }
-
-/** Build the candidate handler. */
-function createCandidatesHandler(agentsOf: () => AgentLookup | undefined): RewindFetchHandler {
+/** Build the candidate handler: the internal picker read over the full host surface. */
+function createCandidatesHandler(
+  agentsOf: () => AgentLookup | undefined,
+  logError: (message: string) => void,
+): RewindFetchHandler {
   return async (request) => {
-    const failure = (code: string, message: string): Response => Response.json({
-      ok: false,
-      error: { code, message, details: {} },
-    } satisfies CandidatesResult)
     try {
-      if (request.headers.get('content-type')?.split(';', 1)[0]?.trim().toLowerCase() !== 'application/json') {
-        return new Response('content type must be application/json', { status: 415 })
-      }
-      let payload: unknown
-      try {
-        payload = await request.json()
-      } catch {
-        return failure('rewind/bad-request', 'body is not JSON')
-      }
-      if (!isRecord(payload)) return failure('rewind/bad-request', 'invalid payload')
-      const sessionId = payload['sessionId']
+      const parsed = await readContractPayload(request)
+      if (!parsed.ok) return parsed.response
+      const sessionId = parsed.payload['sessionId']
       if (typeof sessionId !== 'string' || sessionId.length === 0) {
-        return failure('rewind/bad-request', 'sessionId must be a non-empty string')
+        return contractFailure('bad-request', 'sessionId must be a non-empty string')
       }
       const agents = agentsOf()
-      if (agents === undefined) return failure('rewind/agents-unavailable', 'agent registry is unavailable')
+      if (agents === undefined) {
+        logError('[dsh-rewind] candidates: the agent registry is unavailable')
+        return contractFailure('internal', 'internal error')
+      }
       const agent = agents.get(sessionId as SessionId)
-      if (agent === undefined) return failure('rewind/session-not-found', `session ${sessionId} is not attached`)
+      if (agent === undefined) {
+        return contractFailure('session-not-found', `session ${sessionId} is not attached`)
+      }
       // Full surface (the store's 100-candidate window), not the loaded chat window.
-      return Response.json({
-        ok: true,
-        value: { candidates: listRewindCandidates(await agent.session.readEvents(), agent.session.surface.nodes) },
-      } satisfies CandidatesResult)
+      return contractSuccess({
+        candidates: listRewindCandidates(await agent.session.readEvents(), agent.session.surface.nodes),
+      })
     } catch (error) {
-      return failure('rewind/failed', error instanceof Error ? error.message : String(error))
+      logError(`[dsh-rewind] candidates failed: ${error instanceof Error ? error.message : String(error)}`)
+      return contractFailure('internal', 'internal error')
     }
   }
 }
@@ -428,8 +419,8 @@ function createContractHandlers(deps: ContractRouteDeps): {
     }
     const agents = deps.agents()
     if (agents === undefined) {
-      deps.logError('[dsh-rewind] the agent registry is unavailable')
-      return contractFailure('internal', 'the agent registry is unavailable')
+      deps.logError('[dsh-rewind] internal failure: the agent registry is unavailable')
+      return contractFailure('internal', 'internal error')
     }
     const agent = agents.get(sessionId as SessionId)
     if (agent === undefined) {
@@ -834,7 +825,7 @@ export function apply(ctx: Context, config?: Config): void {
     registerRoute(CONTRACT_PREVIEW_PATH, ['POST'], contract.preview)
     registerRoute(CONTRACT_COMMIT_PATH, ['POST'], contract.commit)
     // Internal picker read: the full host surface, not the contract.
-    registerRoute(REWIND_CANDIDATES_PATH, ['POST'], createCandidatesHandler(agentsOf))
+    registerRoute(REWIND_CANDIDATES_PATH, ['POST'], createCandidatesHandler(agentsOf, message => ctx.logger.error(message)))
   })
 
   ctx.inject(['fs', 'workingDirectory'], (scope) => {

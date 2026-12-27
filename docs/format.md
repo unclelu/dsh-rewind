@@ -75,8 +75,8 @@ Load decision:
 "Discard the new storage" removes exactly `meta.json`, `manifest.json`,
 `blobs/`, `staging/` and any v3-era `checkpoints/` / `versions/`; it never
 touches old snapshot members (see [Old data](#old-data)). Discard is
-best-effort: a failed removal is swallowed, and the next load retries the same
-branch.
+fail-closed: a failed removal propagates and aborts the load, and the next
+load retries the same branch.
 
 ## Manifest file
 

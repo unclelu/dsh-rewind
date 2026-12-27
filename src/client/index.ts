@@ -116,7 +116,6 @@ export interface ClientContext {
   /** Client-root event subscription (the reset that invalidates the catalog). */
   on(event: string, listener: () => void): () => void
   slots: unknown
-  commandUi: unknown
   /** Register this bundle's public command-face service (`ctx.dshRewind`). */
   provide(name: string, value?: unknown): unknown
   /** Per-entry configuration forms (this bundle's own entry included). */
@@ -217,19 +216,9 @@ export function apply(ctx: ClientContext): void {
     installChatViewVisibility(ctx)
 
     // ---- shared session/chat capabilities for the text flow ----
-    // `sessionOf` resolves a session id to its live face; `isMainViewSession`
-    // is the session switch check the composer refill needs (fill only the
-    // session the rewind actually happened in).
+    // `sessionOf` resolves a session id to its live face.
     const sessionOf = (sessionId: string): SessionFace | undefined =>
       ctx.sessions.binding(sessionId as SessionId)?.session
-    /**
-     * Whether a session is the one the MAIN VIEW retains — what
-     * `SessionListState.current` used to say before 0.1.6-alpha.2 deleted it; it
-     * is the `mainView` count `ui-session` itself checks. A predicate rather
-     * than "the current session id", so two windows cannot pick the wrong one.
-     */
-    const isMainViewSession = (sessionId: string): boolean =>
-      (ctx.sessions.list.getSnapshot().byId[sessionId as SessionId]?.retainedBy.mainView ?? 0) > 0
     /** Locale switches re-render the pending layer's portaled labels. */
     const subscribeLocale = (cb: () => void): (() => void) => ctx.locale.subscribe(cb)
 
@@ -486,7 +475,7 @@ export function apply(ctx: ClientContext): void {
           checkpointingEnabled: checkpointingEnabled(),
           previewCall: previewOverApi,
           focusComposer,
-          onRewind: mode => { void runRewindAndFill(face, candidate.seq, mode, isMainViewSession, setComposerText, restoreImages, code => t(contractErrorKey(code))) },
+          onRewind: mode => { void runRewindAndFill(face, candidate.seq, mode, setComposerText, restoreImages, code => t(contractErrorKey(code))) },
         })
       },
     }
@@ -539,7 +528,7 @@ export function apply(ctx: ClientContext): void {
         checkpointingEnabled: checkpointingEnabled(),
         previewCall: previewOverApi,
         focusComposer,
-        onRewind: mode => { void runRewindAndFill(face, target, mode, isMainViewSession, setComposerText, restoreImages, code => t(contractErrorKey(code))) },
+        onRewind: mode => { void runRewindAndFill(face, target, mode, setComposerText, restoreImages, code => t(contractErrorKey(code))) },
       })
       return true
     }

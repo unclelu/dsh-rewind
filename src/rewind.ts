@@ -21,7 +21,6 @@ export { REWIND_MARKER_SOURCE } from './marker.ts'
 
 /** Expected failure codes; each maps to a concise human outcome. */
 export type RewindErrorCode =
-  | 'no-user-messages'
   | 'not-a-user-message'
   | 'not-on-surface'
 
