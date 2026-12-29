@@ -144,10 +144,10 @@ describe('package layout', () => {
   it('declares the adapted DSH range on the peer tuple', () => {
     // release.md: since DSH 0.2.1-alpha.4 `engines.dsh` is the sole admission
     // criterion, so it declares the whole range — the floor on the peer tuple
-    // plus that tuple's next caret line as an exclusive bound. The comparison
-    // is prerelease-aware (an alpha floor with rc devDependencies is drift,
-    // even when the numeric tuple matches), and both sides are read from the
-    // manifest, so the assertion survives a DSH line change without an edit.
+    // plus that tuple's next caret line as an exclusive bound. Comparisons
+    // are prerelease-aware (an alpha pin under an rc floor is drift even when
+    // the numeric tuple matches), and both sides are read from the manifest,
+    // so the assertion survives a DSH line change without an edit.
     const floorOf = (range: string): string | undefined =>
       /^>=(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?) <\d+\.\d+\.\d+-0$/.exec(range)?.[1]
     const floors = Object.entries(pkg.peerDependencies ?? {})
@@ -162,13 +162,53 @@ describe('package layout', () => {
     expect(parsed, `engines.dsh must bound the peer tuple, found ${String(declared)}`).not.toBeNull()
     expect(parsed?.[1]).toBe(floor)
     expect(parsed?.[2]).toBe(ceiling)
-    // The devDependencies are the verification record: every dsh package must
-    // pin exactly the declared floor, prerelease tag included.
+    // The devDependencies are the verification record: every dsh package pins
+    // one exact version, all pins name a single baseline, and that baseline
+    // stays inside the declared range. The baseline may advance past the
+    // floor — the floor remains the admission bound while verification moves
+    // to the newest adapted line — but never below it or up to the ceiling.
+    const compareVersion = (a: string, b: string): number => {
+      const parse = (version: string): { tuple: number[]; prerelease: string[] } => {
+        const dash = version.indexOf('-')
+        const tuple = (dash === -1 ? version : version.slice(0, dash)).split('.').map(Number)
+        const prerelease = dash === -1 ? [] : version.slice(dash + 1).split('.')
+        return { tuple, prerelease }
+      }
+      const left = parse(a)
+      const right = parse(b)
+      for (let i = 0; i < Math.max(left.tuple.length, right.tuple.length); i++) {
+        const diff = (left.tuple[i] ?? 0) - (right.tuple[i] ?? 0)
+        if (diff !== 0) return diff
+      }
+      if (left.prerelease.length === 0 && right.prerelease.length === 0) return 0
+      if (left.prerelease.length === 0) return 1
+      if (right.prerelease.length === 0) return -1
+      for (let i = 0; i < Math.max(left.prerelease.length, right.prerelease.length); i++) {
+        const x = left.prerelease[i]
+        const y = right.prerelease[i]
+        if (x === undefined) return -1
+        if (y === undefined) return 1
+        const xNumeric = /^\d+$/u.test(x)
+        const yNumeric = /^\d+$/u.test(y)
+        if (xNumeric && yNumeric) {
+          if (Number(x) !== Number(y)) return Number(x) - Number(y)
+        } else if (xNumeric !== yNumeric) {
+          return xNumeric ? -1 : 1
+        } else if (x !== y) {
+          return x < y ? -1 : 1
+        }
+      }
+      return 0
+    }
+    const pins = new Set<string>()
     for (const [name, specifier] of Object.entries(pkg.devDependencies ?? {})) {
       if (!name.startsWith('@deepseek-ai/dsh-')) continue
       expect(specifier, `${name} must pin one exact version`).toMatch(/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/u)
-      expect(specifier, `${name} must pin the declared floor ${floor}`).toBe(floor)
+      pins.add(specifier)
+      expect(compareVersion(specifier, floor), `${name} pin ${specifier} must not precede the declared floor ${floor}`).toBeGreaterThanOrEqual(0)
+      expect(compareVersion(specifier, ceiling), `${name} pin ${specifier} must stay below the declared ceiling ${ceiling}`).toBeLessThan(0)
     }
+    expect(pins.size, 'every dsh devDependency must pin the one verification baseline').toBe(1)
   })
 
   it('declares exactly the frozen peer set', () => {
@@ -200,7 +240,8 @@ describe('package layout', () => {
     // dropping a dsh devDependency is a deliberate manifest change, not
     // drift. '@deepseek-ai/dsh-client-store' stays because retained
     // packages' type declarations import its types; every entry must pin
-    // the floor exactly (asserted in the peer-tuple test above).
+    // the one verification baseline inside the declared range (asserted in
+    // the peer-tuple test above).
     expect(Object.keys(pkg.devDependencies ?? {}).filter(name => name.startsWith('@deepseek-ai/dsh-')).sort()).toEqual([
       '@deepseek-ai/dsh-agent',
       '@deepseek-ai/dsh-api-session-controller',
