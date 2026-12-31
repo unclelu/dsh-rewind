@@ -46,8 +46,10 @@ import {
 } from './engine.ts'
 import { DEFAULT_MAX_FILE_BYTES, SnapshotStore, type RestoreOutcome } from './store/index.ts'
 import {
+  claimAutoCleanup,
   DEFAULT_CLEANUP_CONFIG,
   runAutoCleanupCheck,
+  type AutoCleanupGate,
   type CleanupConfig,
   type CleanupSettings,
 } from './snapshot-cleanup.ts'
@@ -362,6 +364,7 @@ const CONTRACT_STATUS: Record<ContractErrorCode, number> = {
   'bad-request': 400,
   'session-not-found': 404,
   'target-missing': 404,
+  'not-on-surface': 404,
   'head-changed': 409,
   'turn-running': 409,
   'commit-in-flight': 409,
@@ -373,6 +376,7 @@ type ContractErrorCode =
   | 'bad-request'
   | 'session-not-found'
   | 'target-missing'
+  | 'not-on-surface'
   | 'head-changed'
   | 'turn-running'
   | 'commit-in-flight'
@@ -386,6 +390,13 @@ function contractFailure(code: ContractErrorCode, message: string): Response {
 /** Encode one successful contract response. */
 function contractSuccess(value: unknown): Response {
   return Response.json({ ok: true, value })
+}
+
+/** A payload `seq`/`headSeq`: a non-negative safe integer, or the refusing response. */
+function contractSeq(value: unknown, name: string): number | Response {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
+    ? value
+    : contractFailure('bad-request', `${name} must be a non-negative integer`)
 }
 
 /** Read a JSON-object request body, or the response refusing it. */
@@ -438,10 +449,7 @@ function createContractHandlers(deps: ContractRouteDeps): {
     const messageId = payload['messageId']
     if (seq !== undefined) {
       if (messageId !== undefined) return contractFailure('bad-request', 'give seq or messageId, not both')
-      if (typeof seq !== 'number' || !Number.isSafeInteger(seq)) {
-        return contractFailure('bad-request', 'seq must be an integer')
-      }
-      return seq
+      return contractSeq(seq, 'seq')
     }
     if (typeof messageId !== 'string' || messageId.length === 0) {
       return contractFailure('bad-request', 'either seq or messageId is required')
@@ -469,7 +477,7 @@ function createContractHandlers(deps: ContractRouteDeps): {
       headSeq,
       withdraw,
       files: files.available
-        ? { available: true, changes: files.changes, skipped: files.skipped }
+        ? { available: true, changes: files.changes, skipped: files.skipped, failed: files.failed }
         : { available: false, reason: files.reason },
     })
   }
@@ -483,19 +491,24 @@ function createContractHandlers(deps: ContractRouteDeps): {
     if (seq instanceof Response) return seq
     const headSeq = parsed.payload['headSeq']
     const mode = parsed.payload['mode']
-    if (typeof headSeq !== 'number' || !Number.isSafeInteger(headSeq)) {
-      return contractFailure('bad-request', 'headSeq must be an integer')
-    }
+    const validHeadSeq = contractSeq(headSeq, 'headSeq')
+    if (validHeadSeq instanceof Response) return validHeadSeq
     if (mode !== 'conversation' && mode !== 'files' && mode !== 'both') {
       return contractFailure('bad-request', 'mode must be conversation, files or both')
     }
-    const result = await deps.engine.commit({ agent, seq, headSeq, mode })
+    const result = await deps.engine.commit({ agent, seq, headSeq: validHeadSeq, mode })
     if (!result.ok) {
       if (result.code === 'internal') deps.logError(`[dsh-rewind] commit failed: ${result.message}`)
       return contractFailure(result.code, result.message)
     }
-    await deps.syncFiles(agent, result.value.files)
-    const value: Record<string, unknown> = {}
+    // POST phase: observing the committed files must never flip the settled
+    // outcome, so a sync fault is logged and swallowed here.
+    try {
+      await deps.syncFiles(agent, result.value.files)
+    } catch (error) {
+      deps.logError(`[dsh-rewind] post-commit file sync failed: ${error instanceof Error ? error.message : String(error)}`)
+    }
+    const value: Record<string, unknown> = { outcome: result.value.outcome }
     if (result.value.conversation !== undefined) value['conversation'] = result.value.conversation
     const files = result.value.files
     if (files !== undefined) {
@@ -581,14 +594,14 @@ async function syncRestoreObservations(
   for (const path of outcome.deleted) {
     const target = await resolveObservationTarget(fs, path)
     if (target === undefined) continue
-    ctx.emit('fs/observed', target, { kind: 'absent' }, actor)
+    await ctx.emit('fs/observed', target, { kind: 'absent' }, actor)
   }
   for (const path of outcome.restored) {
     const target = await resolveObservationTarget(fs, path)
     if (target === undefined) continue
     const info = await fs.stat(target).catch(() => undefined)
     if (info === undefined) continue
-    ctx.emit('fs/observed', target, { kind: 'present', version: info.version }, actor)
+    await ctx.emit('fs/observed', target, { kind: 'present', version: info.version }, actor)
   }
 }
 
@@ -613,20 +626,17 @@ async function syncCommittedFiles(
   })
 }
 
-/** One mount's lazy auto-cleanup latch. */
-interface CleanupGate {
-  checked: boolean
-}
-
 /**
- * Lazy auto-cleanup gate: the first session activity of a mount (a user message
- * or a tool call) runs the sweep at most once. After that the mount does not
- * check again; a restart or remount resets the gate. Runs in the background
+ * Lazy auto-cleanup gate: session activity of a mount (a user message or a
+ * tool call) runs the sweep at most once per resolved policy value. The
+ * policy is peeked before the gate is claimed, so an unreadable, disabled
+ * or invalid policy never consumes the claim, and changing the policy
+ * (including `maxAgeDays`) re-arms the gate. Runs in the background
  * (voided by callers).
  *
  * Each `apply` owns its gate, so a live disable → enable round trip gets a
- * fresh check instead of inheriting another mount's "already checked" latch.
- * @param gate - this mount's latch; set before the sweep begins.
+ * fresh check instead of inheriting another mount's claimed latch.
+ * @param gate - this mount's latch; claimed only for a runnable policy.
  * @param signal - the mount's lifecycle signal; an aborted mount prunes nothing.
  */
 async function maybeRunAutoCleanup(
@@ -635,14 +645,15 @@ async function maybeRunAutoCleanup(
   sessionId: string | undefined,
   config: Config | undefined,
   signal: AbortSignal | undefined,
-  gate: CleanupGate,
+  gate: AutoCleanupGate,
 ): Promise<void> {
-  if (gate.checked || signal?.aborted === true) return
-  gate.checked = true
+  if (signal?.aborted === true) return
+  const policy = await readCleanupPolicy(config)
+  if (!policy.ok || !claimAutoCleanup(gate, policy.config)) return
   try {
     await runAutoCleanupCheck({
       pruner: store,
-      readConfig: () => readCleanupPolicy(config),
+      readConfig: async () => policy,
       log: msg => ctx.logger.warn(msg),
       ...(signal === undefined ? {} : { signal }),
     }, sessionId)
@@ -701,7 +712,7 @@ async function readCleanupPolicy(
 export function apply(ctx: Context, config?: Config): void {
   // Fresh per-mount host state: a fired sweep gate would otherwise survive a
   // live disable → enable round trip.
-  const cleanupGate: CleanupGate = { checked: false }
+  const cleanupGate: AutoCleanupGate = { checkedKey: null }
   // Cancels this mount's in-flight background work when the fiber disposes: the
   // live plugin manager can unload the plugin at any moment, and neither async
   // listener body may keep writing to disk or reading a disposed service.

@@ -4,7 +4,7 @@
  * name skip. Everything runs against real files under a temporary directory.
  */
 import { existsSync } from 'node:fs'
-import { mkdir, mkdtemp, readdir, rm, utimes, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readdir, readFile, rm, utimes, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
@@ -105,6 +105,7 @@ describe('pruneStale', () => {
     await expect(store.pruneStale({ maxAgeDays: -1 })).rejects.toBeInstanceOf(RangeError)
     await expect(store.pruneStale({ maxAgeDays: Number.NaN })).rejects.toBeInstanceOf(RangeError)
     await expect(store.pruneStale({ maxAgeDays: Number.POSITIVE_INFINITY })).rejects.toBeInstanceOf(RangeError)
+    await expect(store.pruneStale({ maxAgeDays: 1.5 })).rejects.toBeInstanceOf(RangeError)
   })
 
   it('does not count or delete directories whose name ends in .tmp', async () => {
@@ -121,6 +122,59 @@ describe('pruneStale', () => {
     expect(existsSync(tmpDir)).toBe(true)
   })
 
+  it('never deletes foreign directories in the root (ownership predicate)', async () => {
+    const old = new Date(Date.now() - OLD_DAYS * 86_400_000)
+    const plain = join(storeRoot, 'someone-elses-dir')
+    await mkdir(plain, { recursive: true })
+    await writeFile(join(plain, 'keep.txt'), 'do not touch')
+    await utimeTree(plain, old)
+    const wrongFormat = join(storeRoot, 'old-format-session')
+    await mkdir(wrongFormat, { recursive: true })
+    await writeFile(join(wrongFormat, 'meta.json'), JSON.stringify({ store: 3, sessionFormat: 3 }))
+    await writeFile(join(wrongFormat, 'data'), 'do not touch')
+    await utimeTree(wrongFormat, old)
+    const owned = await seedSession('old-owned', OLD_DAYS)
+
+    const report = await store.pruneStale({ maxAgeDays: 30 })
+
+    expect(report.deleted).toBe(1)
+    expect(existsSync(plain)).toBe(true)
+    expect(existsSync(wrongFormat)).toBe(true)
+    expect(existsSync(owned)).toBe(false)
+  })
+
+  it('deletes nothing while the root marker names a newer format', async () => {
+    const owned = await seedSession('old-owned', OLD_DAYS)
+    await mkdir(storeRoot, { recursive: true })
+    await writeFile(join(storeRoot, 'store-owned.json'), JSON.stringify({ store: 99 }))
+
+    const report = await store.pruneStale({ maxAgeDays: 30 })
+
+    expect(report.deleted).toBe(0)
+    expect(existsSync(owned)).toBe(true)
+  })
+
+  it('backfills the root ownership marker on a successful load', async () => {
+    await seedSession('some-session', 0)
+    // A codec-valid manifest (parent must be a string when present).
+    await writeFile(
+      join(storeRoot, 'some-session', 'manifest.json'),
+      JSON.stringify({
+        store: 4,
+        checkpoints: [{
+          messageId: 'm1', time: 1,
+          files: { '/workspace/a.txt': { v: 1, blob: HASH, size: 9, mode: 0o644, parent: '/workspace', mtimeMs: 1 } },
+        }],
+      }),
+    )
+    expect(existsSync(join(storeRoot, 'store-owned.json'))).toBe(false)
+
+    await store.loadSession({ id: 'some-session', version: 4, messageIds: ['m1'] })
+
+    const marker = JSON.parse(await readFile(join(storeRoot, 'store-owned.json'), 'utf8')) as unknown
+    expect(marker).toEqual({ store: 4 })
+  })
+
   it('reports zeros for a missing store root', async () => {
     const missing = new SnapshotStore(join(root, 'no-such-dir'))
     await expect(missing.pruneStale({ maxAgeDays: 30 })).resolves.toEqual({
@@ -130,6 +184,9 @@ describe('pruneStale', () => {
       kept: 0,
       remainingBytes: 0,
       skippedActive: 0,
+      skippedForeign: 0,
+      failed: 0,
+      aborted: false,
       dryRun: false,
     })
   })

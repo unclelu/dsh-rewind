@@ -2,7 +2,8 @@
  * Filesystem primitives for the pure-TS checkpoint store.
  *
  * Ported function-by-function from the former Rust core's `fs.rs`, keeping
- * its invariants: temp+rename atomic writes (no fsync), symlink guards via
+ * its invariants: temp+rename atomic writes (tiered fsync, see
+ * {@link atomicWriteJson}), symlink guards via
  * `lstat`, parent location pins via realpath, and Windows verbatim-prefix
  * handling. Paths surface as strings exactly as Node presents them.
  *
@@ -10,7 +11,7 @@
  */
 
 import { createHash, randomUUID } from 'node:crypto'
-import { copyFile, lstat, mkdir, readFile, readdir, realpath, rename, rm, stat, writeFile, chmod } from 'node:fs/promises'
+import { copyFile, lstat, mkdir, open, readFile, readdir, realpath, rename, rm, stat, chmod } from 'node:fs/promises'
 import { createReadStream, createWriteStream } from 'node:fs'
 import * as path from 'node:path'
 import { Transform } from 'node:stream'
@@ -168,6 +169,42 @@ export async function parentStillMatches(filePath: string, recorded: string | nu
 }
 
 /**
+ * Resolve `segments` under `base` to a pinned absolute path, or null when
+ * the result would escape `base` through a symlink (audit HS-H1). The
+ * nearest existing ancestor is realpath-resolved and must stay inside the
+ * realpath of `base`; segments below that ancestor do not exist yet, so
+ * they cannot hide a link. Store-root deletion/write channels go through
+ * this pin so nothing is ever removed outside the root.
+ */
+export async function resolvePinned(base: string, ...segments: string[]): Promise<string | null> {
+  const baseAbs = absoluteNormalized(base)
+  if (baseAbs === null) return null
+  const lexical = absoluteNormalized(P.join(baseAbs, ...segments))
+  if (lexical === null) return null
+  if (stripPrefixPaths(baseAbs, lexical) === null) return null
+  let baseReal: string
+  try {
+    baseReal = await realpathOf(base)
+  } catch {
+    return null
+  }
+  const ancestor = await nearestExistingAncestor(lexical)
+  if (ancestor === null) return null
+  let ancestorReal: string
+  try {
+    ancestorReal = await realpathOf(ancestor)
+  } catch {
+    return null
+  }
+  if (stripPrefixPaths(baseReal, ancestorReal) === null) return null
+  const ancestorAbs = absoluteNormalized(ancestor)
+  if (ancestorAbs === null) return null
+  const rel = stripPrefixPaths(ancestorAbs, lexical)
+  if (rel === null) return null
+  return rel.length === 0 ? ancestorReal : lexicalNormalize(P.join(ancestorReal, rel))
+}
+
+/**
  * Whether a path is trackable as a regular file: a regular file with exactly
  * one hard link. (Probed on Windows: Node `lstat().nlink` is populated and
  * reflects hard links, so no platform fallback is needed.)
@@ -244,21 +281,59 @@ export async function removePathForce(p: string, recursive: boolean): Promise<vo
   await rm(p, { force: false })
 }
 
-/** Atomic JSON write: fresh temp in the same directory, then rename over. */
-export async function atomicWriteJson(file: string, json: string): Promise<void> {
+/** Durability options for {@link atomicWriteJson}. */
+export interface AtomicWriteOptions {
+  /** Sync the temp file before rename (default `true`). */
+  readonly fsync?: boolean
+  /** Observability seam fired after each sync a test may count. */
+  readonly onSync?: (kind: 'file' | 'dir') => void
+}
+
+/**
+ * Atomic JSON write: fresh temp in the same directory, sync (unless
+ * disabled), then rename over. Tiered durability: the file sync always
+ * applies when enabled; the parent-directory sync (which makes the rename
+ * itself durable) runs only on POSIX, where it has a defined meaning — on
+ * Windows only file sync + rename is promised. Directory-sync failures are
+ * swallowed (some filesystems reject them); the file tier still holds.
+ */
+export async function atomicWriteJson(file: string, json: string, opts: AtomicWriteOptions = {}): Promise<void> {
   const temp = `${file}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`
-  await writeFile(temp, json, { encoding: 'utf8', flag: 'wx' })
+  const sync = opts.fsync !== false
+  const handle = await open(temp, 'wx')
+  try {
+    await handle.writeFile(json, 'utf8')
+    if (sync) {
+      await handle.sync()
+      opts.onSync?.('file')
+    }
+  } finally {
+    await handle.close()
+  }
   // On Windows a rename over an existing target can transiently fail with
   // EPERM while a concurrent writer renames onto the same file. The temp
   // name is unique, so retrying the rename is safe.
   for (let attempt = 0; ; attempt++) {
     try {
       await rename(temp, file)
-      return
+      break
     } catch (error) {
       const code = errorCode(error)
       if (attempt >= 9 || (code !== 'EPERM' && code !== 'EBUSY' && code !== 'EACCES')) throw error
       await new Promise(resolve => setTimeout(resolve, 5 + attempt * 5))
+    }
+  }
+  if (sync && process.platform !== 'win32') {
+    try {
+      const dirHandle = await open(P.dirname(file), 'r')
+      try {
+        await dirHandle.sync()
+        opts.onSync?.('dir')
+      } finally {
+        await dirHandle.close()
+      }
+    } catch {
+      // Directory sync is unsupported on some filesystems; file tier holds.
     }
   }
 }
@@ -346,6 +421,27 @@ export async function copyWithHash(source: string, destTemp: string, maxFileByte
   return { hash: hash.digest('hex'), size, mtimeMs: before.mtimeMs, mode: modeOf(before) }
 }
 
+/**
+ * The blob verification channel: true only when the blob at `path` is a
+ * regular file whose size equals `expectedSize` and whose sha256 equals
+ * `expectedHash`. Size is checked before any hashing, so a wrong-size or
+ * missing blob costs no content read.
+ */
+export async function verifyBlob(path: string, expectedHash: string, expectedSize: number): Promise<boolean> {
+  let stats: Stats
+  try {
+    stats = await stat(path)
+  } catch {
+    return false
+  }
+  if (!stats.isFile() || stats.size !== expectedSize) return false
+  try {
+    return await hashFile(path) === expectedHash
+  } catch {
+    return false
+  }
+}
+
 /** Streaming sha256 hex of a file's contents. */
 export async function hashFile(p: string): Promise<string> {
   const hash = createHash('sha256')
@@ -354,13 +450,15 @@ export async function hashFile(p: string): Promise<string> {
 }
 
 /**
- * Exclusive copy onto `destTemp`: any pre-existing entry (including a
- * symlink) is unlinked first so the copy can never write through a link.
+ * Exclusive copy onto `destTemp`, which the caller must pass as a fresh,
+ * unpredictable path that does not exist yet: nothing is unlinked first,
+ * so a planted entry at a predictable temp path is never deleted or
+ * written through (audit HS-L2). A partial file left by our own failed
+ * reflink attempt below is removed before the plain-copy retry.
  * Tries reflink (`COPYFILE_FICLONE`) and falls back to a plain copy.
  * Returns the number of bytes copied.
  */
 export async function copyExclusive(source: string, destTemp: string): Promise<number> {
-  await removeFileForce(destTemp)
   try {
     await copyFile(source, destTemp, fsConstants.COPYFILE_FICLONE | fsConstants.COPYFILE_EXCL)
   } catch {

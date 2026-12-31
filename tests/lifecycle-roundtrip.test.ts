@@ -381,6 +381,8 @@ describe('live disable → enable round trip', () => {
       await mkdir(blobs, { recursive: true })
       const manifest = join(dir, 'manifest.json')
       await writeFile(manifest, '{"store":4,"sessionFormat":4,"checkpoints":[]}', 'utf8')
+      const meta = join(dir, 'meta.json')
+      await writeFile(meta, '{"store":4,"sessionFormat":4}', 'utf8')
       const blob = join(blobs, 'cd'.repeat(32))
       await writeFile(blob, '{}', 'utf8')
       const t = new Date(Date.now() - 40 * 86_400_000)
@@ -388,6 +390,7 @@ describe('live disable → enable round trip', () => {
       await utimes(blobs, t, t)
       await utimes(join(dir, 'blobs'), t, t)
       await utimes(manifest, t, t)
+      await utimes(meta, t, t)
       await utimes(dir, t, t)
       return dir
     }

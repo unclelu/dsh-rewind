@@ -10,13 +10,16 @@
  */
 
 import { randomUUID } from 'node:crypto'
-import { lstat, readdir, rename, stat } from 'node:fs/promises'
+import { lstat, readdir, rename, stat, utimes } from 'node:fs/promises'
 import type { Dirent, Stats } from 'node:fs'
 import { dirname, join } from 'node:path'
 import {
   DEFAULT_MAX_FILE_BYTES,
   UnknownStoreVersionError,
+  StoreRefusedError,
   type Checkpoint,
+  type FailedCode,
+  type FailedPath,
   type FileImpact,
   type FileState,
   type PruneStaleReport,
@@ -29,12 +32,14 @@ import {
 } from './contract.ts'
 import {
   CURRENT_STORE_VERSION,
-  parseManifest,
+  parseManifestLenient,
   parseMeta,
+  parseRootMarker,
   safeFileId,
   safeSessionId,
   serializeManifest,
   serializeMeta,
+  serializeRootMarker,
   type Manifest,
 } from './manifest.ts'
 import {
@@ -42,7 +47,6 @@ import {
   chmodBestEffort,
   compareUtf8,
   copyWithHash,
-  copyExclusive,
   dirSizeAndLastActive,
   ensureDir,
   hashFile,
@@ -53,11 +57,14 @@ import {
   parentStillMatches,
   OverCapError,
   readTextIfExists,
+  resolvePinned,
+  verifyBlob,
   removeFileForce,
   removePathForce,
 } from './fs.ts'
 
 const META_FILE = 'meta.json'
+const OWNED_FILE = 'store-owned.json'
 const MANIFEST_FILE = 'manifest.json'
 const BLOBS_DIR = 'blobs'
 const STAGING_DIR = 'staging'
@@ -102,11 +109,19 @@ interface SessionState {
   order: Checkpoint[]
   current: Checkpoint | null
   unavailableVersion: { readonly version: number; readonly source: string } | null
+  /** Whole store refused at load (root marker unreadable or newer). */
+  refused: boolean
   lastTime: number
   staged: Map<string, StagedCapture>
   stageSeq: number
   nextVersionByPath: Map<string, number>
   loaded: boolean
+  /**
+   * Loaded through the zero-write variant: no load-time writes happened
+   * (no discards, manifest rewrite, root marker or GC), so a writable
+   * `loadSession` must reload before anything writes through this state.
+   */
+  readOnlyLoaded: boolean
 }
 
 /** One planned file operation (restore a blob, or delete a live file). */
@@ -120,11 +135,48 @@ interface PlannedAction {
 interface RestorePlan {
   readonly actions: PlannedAction[]
   readonly skipped: SkippedPath[]
-  readonly failed: { readonly path: string; readonly message: string }[]
+  readonly failed: FailedPath[]
 }
 
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error)
+/** Fixed sanitized texts per failed code; raw system errors never surface. */
+const FAILED_TEXT: Record<FailedCode, string> = {
+  'blob-corrupt': 'recorded content failed verification',
+  'blob-missing': 'recorded version is missing or has the wrong size',
+  oversized: 'file exceeds the maximum tracked size',
+  io: 'file operation failed',
+}
+
+/** Internal: a blob's bytes do not match the hash its name promises. */
+class BlobCorruptError extends Error {
+  readonly code = 'blob-corrupt'
+
+  constructor() {
+    super('blob content does not match its recorded hash')
+    this.name = 'BlobCorruptError'
+  }
+}
+
+function failedEntry(path: string, code: FailedCode): FailedPath {
+  return { path, code, message: FAILED_TEXT[code] }
+}
+
+function failedCodeOf(error: unknown): FailedCode {
+  if (error instanceof BlobCorruptError) return 'blob-corrupt'
+  if (error instanceof OverCapError) return 'oversized'
+  if (typeof error === 'object' && error !== null && 'code' in error) {
+    const code = (error as { code?: unknown }).code
+    if (code === 'blob-corrupt' || code === 'blob-missing' || code === 'oversized') return code
+  }
+  return 'io'
+}
+
+/** Warning detail sanitization: keep only a stable error code, never raw text. */
+function sanitizeDetail(error: unknown): string {
+  if (typeof error === 'object' && error !== null && 'code' in error) {
+    const code = (error as { code?: unknown }).code
+    if (typeof code === 'string' && code.length > 0 && code.length <= 32) return code
+  }
+  return 'io'
 }
 
 function isEnoent(error: unknown): boolean {
@@ -163,19 +215,27 @@ class LinkedSessionDirError extends Error {
 export class SnapshotStore {
   private readonly root: string
   private readonly maxFileBytes: number
+  private readonly fsyncCommits: boolean
   private readonly sessions = new Map<string, SessionState>()
   private readonly chains = new Map<string, Promise<void>>()
   private readonly legacyWarned = new Set<string>()
+  private readonly sessionActive = new Map<string, number>()
   private blobTempSeq = 0
   private readonly instanceTag = randomUUID().slice(0, 8)
 
   constructor(root: string, opts?: SnapshotStoreOptions) {
     this.root = root
     this.maxFileBytes = opts?.maxFileBytes ?? DEFAULT_MAX_FILE_BYTES
+    this.fsyncCommits = opts?.fsyncCommits !== false
   }
 
   isLoaded(sessionId: string): boolean {
     return this.sessions.get(sessionId)?.loaded ?? false
+  }
+
+  /** Whether the session's loaded state came through the read-only variant. */
+  isLoadedReadOnly(sessionId: string): boolean {
+    return this.sessions.get(sessionId)?.readOnlyLoaded ?? false
   }
 
   async exists(path: string): Promise<boolean> {
@@ -206,19 +266,23 @@ export class SnapshotStore {
 
   async loadSession(
     session: StoreSession,
-    opts?: { readonly force?: boolean },
+    opts?: { readonly force?: boolean; readonly readOnly?: boolean },
   ): Promise<{ warnings: StoreWarning[] }> {
     try {
       return await this.runExclusive(session.id, async () => {
         const state = this.getOrCreateState(session.id)
-        if (state.loaded && opts?.force !== true) {
+        const readOnly = opts?.readOnly === true
+        // A writable caller reloads a read-only-loaded state; every other
+        // already-loaded combination is a no-op.
+        if (state.loaded && opts?.force !== true && (readOnly || !state.readOnlyLoaded)) {
           return { warnings: [] }
         }
         state.loaded = false
         this.resetState(state)
         const warnings: StoreWarning[] = []
-        await this.loadLocked(session, state, warnings)
+        await this.loadLocked(session, state, warnings, readOnly)
         state.loaded = true
+        state.readOnlyLoaded = readOnly
         return { warnings }
       })
     } catch (error) {
@@ -347,17 +411,19 @@ export class SnapshotStore {
   async preview(sessionId: string, _messageId: string): Promise<{
     readonly files: readonly FileImpact[]
     readonly skipped: readonly SkippedPath[]
+    readonly failed: readonly FailedPath[]
     readonly noCheckpoint: boolean
   }> {
     return this.runExclusive(sessionId, async () => {
       const state = this.getOrCreateState(sessionId)
       this.assertUsable(state, sessionId)
       const targetIndex = state.order.findIndex(cp => cp.messageId === _messageId)
-      if (targetIndex === -1) return { files: [], skipped: [], noCheckpoint: true }
+      if (targetIndex === -1) return { files: [], skipped: [], failed: [], noCheckpoint: true }
       const plan = await this.planLocked(sessionId, state, targetIndex)
       return {
         files: plan.actions.map(action => ({ path: action.path, action: action.kind })),
         skipped: plan.skipped,
+        failed: plan.failed,
         noCheckpoint: false,
       }
     })
@@ -375,7 +441,7 @@ export class SnapshotStore {
       const restored: string[] = []
       const deleted: string[] = []
       const skipped: SkippedPath[] = [...plan.skipped]
-      const failed: { path: string; message: string }[] = [...plan.failed]
+      const failed: FailedPath[] = [...plan.failed]
       for (const action of plan.actions) {
         const { path, row } = action
         if (!await parentStillMatches(path, row.parent)) {
@@ -395,7 +461,7 @@ export class SnapshotStore {
             restored.push(path)
           }
         } catch (error) {
-          failed.push({ path, message: errorMessage(error) })
+          failed.push(failedEntry(path, failedCodeOf(error)))
         }
       }
       // Plan-level entries arrive sorted; execution-time appends above do
@@ -415,24 +481,30 @@ export class SnapshotStore {
     readonly keepActiveId?: string
     readonly maxAgeDays: number
     readonly dryRun?: boolean
+    readonly signal?: AbortSignal
   }): Promise<PruneStaleReport> {
-    if (!Number.isFinite(opts.maxAgeDays) || opts.maxAgeDays <= 0) {
-      throw new RangeError(`maxAgeDays must be finite and positive, got ${opts.maxAgeDays}`)
+    if (!Number.isInteger(opts.maxAgeDays) || opts.maxAgeDays <= 0) {
+      throw new RangeError(`maxAgeDays must be a positive integer, got ${opts.maxAgeDays}`)
     }
-    const run = this.pruneChain.then(() => this.pruneLocked(opts.keepActiveId, opts.maxAgeDays, opts.dryRun === true))
+    const run = this.pruneChain.then(() => this.pruneLocked(opts.keepActiveId, opts.maxAgeDays, opts.dryRun === true, opts.signal))
     this.pruneChain = run.then(() => undefined, () => undefined)
     return run
   }
 
-  private async pruneLocked(keepActiveId: string | undefined, maxAgeDays: number, dryRun: boolean): Promise<PruneStaleReport> {
+  private async pruneLocked(keepActiveId: string | undefined, maxAgeDays: number, dryRun: boolean, signal?: AbortSignal): Promise<PruneStaleReport> {
     const cutoff = Date.now() - maxAgeDays * 86_400_000
     const keepName = keepActiveId === undefined ? null : safeSessionId(keepActiveId)
+    // Root ownership gate (audit HS-H1): a refused marker (unreadable or a
+    // newer format than this build understands) stops every deletion this
+    // round; even with a good marker, only directories carrying a
+    // supported-format meta.json are ever removed below.
+    const pruneAllowed = (await this.readRootMarkerState()) !== 'refused'
     let names: string[]
     try {
       names = await readdir(this.root)
     } catch (error) {
       if (isEnoent(error)) {
-        return { scanned: 0, deleted: 0, freedBytes: 0, kept: 0, remainingBytes: 0, skippedActive: 0, dryRun }
+        return { scanned: 0, deleted: 0, freedBytes: 0, kept: 0, remainingBytes: 0, skippedActive: 0, skippedForeign: 0, failed: 0, aborted: false, dryRun }
       }
       throw error
     }
@@ -442,7 +514,14 @@ export class SnapshotStore {
     let kept = 0
     let remainingBytes = 0
     let skippedActive = 0
+    let skippedForeign = 0
+    let failed = 0
+    let aborted = false
     for (const name of names) {
+      if (signal?.aborted) {
+        aborted = true
+        break
+      }
       if (name.endsWith('.tmp')) continue
       const dir = join(this.root, name)
       let stats: Stats
@@ -460,34 +539,107 @@ export class SnapshotStore {
         continue
       }
       if (lastActiveMs < cutoff) {
-        deleted++
-        freedBytes += size
-        if (!dryRun) await removePathForce(dir, true)
+        const pinned = pruneAllowed && (await this.isOwnedSessionDir(dir))
+          ? await resolvePinned(this.root, name)
+          : null
+        if (pinned === null) {
+          // Ownership gate refused this candidate (foreign directory, or the
+          // root marker refused the whole round); it stays put and counts.
+          skippedForeign++
+          kept++
+          remainingBytes += size
+          continue
+        }
+        if (dryRun) {
+          deleted++
+          freedBytes += size
+        } else {
+          try {
+            await removePathForce(pinned, true)
+            deleted++
+            freedBytes += size
+          } catch {
+            // One undeletable directory never aborts the sweep.
+            failed++
+          }
+        }
       } else {
         kept++
         remainingBytes += size
       }
     }
     if (!dryRun) await this.forgetMissingSessions()
-    return { scanned, deleted, freedBytes, kept, remainingBytes, skippedActive, dryRun }
+    return { scanned, deleted, freedBytes, kept, remainingBytes, skippedActive, skippedForeign, failed, aborted, dryRun }
   }
 
-  /** Drop in-memory state for sessions whose directory vanished (swept above). */
+  /**
+   * Drop in-memory state for sessions whose directory vanished (swept above).
+   * Lock order: this runs on the prune chain, which never waits on a
+   * per-session chain (and per-session chains never wait on it), so there
+   * is no wait cycle; a session with an operation in flight is skipped and
+   * converges on the next sweep instead of being forgotten mid-operation.
+   */
   private async forgetMissingSessions(): Promise<void> {
     for (const [sessionId, state] of [...this.sessions]) {
       try {
         await lstat(this.sessionDir(sessionId))
       } catch (error) {
         if (!isEnoent(error)) continue
+        if ((this.sessionActive.get(sessionId) ?? 0) > 0) continue
         state.loaded = false
         state.order = []
         state.current = null
         state.unavailableVersion = null
+        state.refused = false
         state.lastTime = 0
         state.staged.clear()
         state.nextVersionByPath.clear()
         this.sessions.delete(sessionId)
       }
+    }
+  }
+
+  /** Root-marker state for the prune gate: supported, absent (legacy), or refused. */
+  private async readRootMarkerState(): Promise<'supported' | 'absent' | 'refused'> {
+    let raw: string | null
+    try {
+      raw = await readTextIfExists(join(this.root, OWNED_FILE))
+    } catch {
+      return 'refused'
+    }
+    if (raw === null) return 'absent'
+    let value: unknown
+    try {
+      value = JSON.parse(raw) as unknown
+    } catch {
+      return 'refused'
+    }
+    const store = parseRootMarker(value)
+    if (store === null || store > CURRENT_STORE_VERSION) return 'refused'
+    return 'supported'
+  }
+
+  /** Backfill the root ownership marker; an existing marker (any state) wins. */
+  private async ensureRootMarker(): Promise<void> {
+    if ((await this.readRootMarkerState()) !== 'absent') return
+    await atomicWriteJson(join(this.root, OWNED_FILE), serializeRootMarker(CURRENT_STORE_VERSION), { fsync: this.fsyncCommits })
+  }
+
+  /**
+   * Ownership predicate for prune deletion: a real directory (never a
+   * symlink) whose meta.json parses as a supported store format. Anything
+   * else in the root is foreign content and is never deleted by a sweep.
+   */
+  private async isOwnedSessionDir(dir: string): Promise<boolean> {
+    try {
+      const stats = await lstat(dir)
+      if (!stats.isDirectory()) return false
+      const raw = await readTextIfExists(join(dir, META_FILE))
+      if (raw === null) return false
+      const meta = parseMeta(JSON.parse(raw) as unknown)
+      return meta !== null && meta.store === CURRENT_STORE_VERSION
+    } catch {
+      return false
     }
   }
 
@@ -504,11 +656,13 @@ export class SnapshotStore {
         order: [],
         current: null,
         unavailableVersion: null,
+        refused: false,
         lastTime: 0,
         staged: new Map(),
         stageSeq: 0,
         nextVersionByPath: new Map(),
         loaded: false,
+        readOnlyLoaded: false,
       }
       this.sessions.set(sessionId, state)
     }
@@ -533,10 +687,17 @@ export class SnapshotStore {
   private runExclusive<T>(sessionId: string, fn: () => Promise<T>): Promise<T> {
     const previous = this.chains.get(sessionId) ?? Promise.resolve()
     const run = previous.then(async () => {
-      if (await this.sessionDirIsLink(sessionId)) {
-        throw new LinkedSessionDirError(this.sessionDir(sessionId))
+      this.sessionActive.set(sessionId, (this.sessionActive.get(sessionId) ?? 0) + 1)
+      try {
+        if (await this.sessionDirIsLink(sessionId)) {
+          throw new LinkedSessionDirError(this.sessionDir(sessionId))
+        }
+        return await fn()
+      } finally {
+        const active = (this.sessionActive.get(sessionId) ?? 1) - 1
+        if (active <= 0) this.sessionActive.delete(sessionId)
+        else this.sessionActive.set(sessionId, active)
       }
-      return fn()
     })
     const tail: Promise<void> = run.then(
       () => undefined,
@@ -553,6 +714,8 @@ export class SnapshotStore {
     state.order = []
     state.current = null
     state.unavailableVersion = null
+    state.refused = false
+    state.readOnlyLoaded = false
     state.lastTime = 0
     state.staged.clear()
     state.nextVersionByPath.clear()
@@ -563,18 +726,35 @@ export class SnapshotStore {
     if (!state.loaded) {
       throw new Error(`checkpoint store for ${sessionId} is not loaded`)
     }
+    if (state.refused) {
+      throw new StoreRefusedError()
+    }
     if (state.unavailableVersion !== null) {
       throw new UnknownStoreVersionError(state.unavailableVersion.version, state.unavailableVersion.source)
     }
   }
 
+  /**
+   * Load one session's state. The read-only variant runs the same pipeline
+   * minus every write (discards, manifest rewrite, root marker, GC), so a
+   * preview can describe the store without ever mutating it; damaged data
+   * then loads as an empty store behind the same warnings.
+   */
   private async loadLocked(
     session: StoreSession,
     state: SessionState,
     warnings: StoreWarning[],
+    readOnly: boolean,
   ): Promise<void> {
     const sessionId = session.id
     const dir = this.sessionDir(sessionId)
+    // Refused root (unreadable/newer marker): neither read nor write, even
+    // when this session has no directory yet. An absent marker is legacy.
+    if ((await this.readRootMarkerState()) === 'refused') {
+      state.refused = true
+      warnings.push(warning('store-refused', sessionId, 'root marker unreadable or newer'))
+      return
+    }
     let names: string[]
     try {
       names = await readdir(dir)
@@ -593,7 +773,7 @@ export class SnapshotStore {
     if (rawMeta === null) {
       if (names.some(name => STORAGE_TRACE_NAMES.has(name))) {
         warnings.push(warning('meta-missing', sessionId))
-        await this.discardStorage(sessionId, DISCARD_NAMES)
+        if (!readOnly) await this.discardStorage(sessionId, DISCARD_NAMES)
       }
       return
     }
@@ -603,46 +783,49 @@ export class SnapshotStore {
       metaValue = JSON.parse(rawMeta) as unknown
     } catch {
       warnings.push(warning('meta-corrupt', sessionId))
-      await this.discardStorage(sessionId, DISCARD_NAMES)
+      if (!readOnly) await this.discardStorage(sessionId, DISCARD_NAMES)
       return
     }
     const meta = parseMeta(metaValue)
     if (meta === null) {
       warnings.push(warning('meta-corrupt', sessionId))
-      await this.discardStorage(sessionId, DISCARD_NAMES)
+      if (!readOnly) await this.discardStorage(sessionId, DISCARD_NAMES)
       return
     }
     if (meta.store > CURRENT_STORE_VERSION) {
-      const message = `checkpoint store version ${meta.store} is newer than this plugin understands (${metaPath})`
       state.unavailableVersion = { version: meta.store, source: metaPath }
-      warnings.push(warning('store-too-new', sessionId, message))
+      warnings.push(warning('store-too-new', sessionId, `version ${meta.store} newer than supported ${CURRENT_STORE_VERSION}`))
       return
     }
     if (meta.store !== CURRENT_STORE_VERSION) {
       warnings.push(warning('store-format-unsupported', sessionId, String(meta.store)))
-      await this.discardStorage(sessionId, DISCARD_NAMES)
+      if (!readOnly) await this.discardStorage(sessionId, DISCARD_NAMES)
       return
     }
     if (meta.sessionFormat !== session.version) {
       warnings.push(warning('session-format-mismatch', sessionId, `${session.version} vs ${meta.sessionFormat}`))
-      await this.discardStorage(sessionId, DISCARD_NAMES)
+      if (!readOnly) await this.discardStorage(sessionId, DISCARD_NAMES)
       return
     }
 
     const manifestPath = join(dir, MANIFEST_FILE)
     const rawManifest = await readTextIfExists(manifestPath)
-    let manifest: Manifest | null = null
+    let parsed: ReturnType<typeof parseManifestLenient> | null = null
     if (rawManifest !== null) {
       try {
-        manifest = parseManifest(JSON.parse(rawManifest) as unknown)
+        parsed = parseManifestLenient(JSON.parse(rawManifest) as unknown)
       } catch {
-        manifest = null
+        parsed = null
       }
     }
-    if (manifest === null) {
+    if (parsed === null || parsed.manifest === null) {
       warnings.push(warning('checkpoint-corrupt', MANIFEST_FILE))
-      await this.discardStorage(sessionId, MANIFEST_DISCARD_NAMES)
+      if (!readOnly) await this.discardStorage(sessionId, MANIFEST_DISCARD_NAMES)
       return
+    }
+    const manifest: Manifest = parsed.manifest
+    if (parsed.rejectedCheckpoints > 0) {
+      warnings.push(warning('checkpoint-quarantined', sessionId, `${parsed.rejectedCheckpoints} checkpoint(s) rejected`))
     }
 
     const messageIds = new Set(session.messageIds)
@@ -663,14 +846,19 @@ export class SnapshotStore {
     state.current = null
     this.seedNextVersions(state, trimmed)
 
-    if (sequenceOf(trimmed) !== sequenceOf(manifest.checkpoints)) {
+    if (!readOnly && sequenceOf(trimmed) !== sequenceOf(manifest.checkpoints)) {
       await atomicWriteJson(
         manifestPath,
         serializeManifest({ store: CURRENT_STORE_VERSION, checkpoints: trimmed }),
+        { fsync: this.fsyncCommits },
       )
     }
 
-    warnings.push(...await this.gc(sessionId, state))
+    if (!readOnly) {
+      await this.ensureRootMarker()
+
+      warnings.push(...await this.gc(sessionId, state))
+    }
   }
 
   /**
@@ -680,9 +868,12 @@ export class SnapshotStore {
    * failures converge on the next load.
    */
   private async discardStorage(sessionId: string, names: readonly string[]): Promise<void> {
-    const dir = this.sessionDir(sessionId)
     for (const name of names) {
-      await removePathForce(join(dir, name), true)
+      const pinned = await resolvePinned(this.root, safeSessionId(sessionId), name)
+      if (pinned === null) {
+        throw new Error(`refusing to discard outside the store root: ${name}`)
+      }
+      await removePathForce(pinned, true)
     }
   }
 
@@ -713,13 +904,16 @@ export class SnapshotStore {
     await atomicWriteJson(
       metaPath,
       serializeMeta({ store: CURRENT_STORE_VERSION, sessionFormat: sessionVersion }),
+      { fsync: this.fsyncCommits },
     )
+    await this.ensureRootMarker()
   }
 
   private async persistManifest(sessionId: string, checkpoints: readonly Checkpoint[]): Promise<void> {
     await atomicWriteJson(
       join(this.sessionDir(sessionId), MANIFEST_FILE),
       serializeManifest({ store: CURRENT_STORE_VERSION, checkpoints: [...checkpoints] }),
+      { fsync: this.fsyncCommits },
     )
   }
 
@@ -764,7 +958,7 @@ export class SnapshotStore {
       live = await lstat(filePath)
     } catch (error) {
       if (!isEnoent(error)) {
-        warnings.push(warning('probe-failed', filePath, errorMessage(error)))
+        warnings.push(warning('probe-failed', filePath, sanitizeDetail(error)))
         return previous
       }
       live = null
@@ -786,7 +980,7 @@ export class SnapshotStore {
         return { v, blob: written.hash, size: written.size, mode: written.mode, parent, mtimeMs: written.mtimeMs }
       } catch (error) {
         if (error instanceof OverCapError) return previous
-        warnings.push(warning('copy-failed', filePath, errorMessage(error)))
+        warnings.push(warning('copy-failed', filePath, sanitizeDetail(error)))
         return previous
       }
     }
@@ -886,8 +1080,9 @@ export class SnapshotStore {
   ): Promise<{ file: string; hash: string; size: number; mtimeMs: number; mode: number }> {
     const stagingDir = join(this.sessionDir(sessionId), STAGING_DIR)
     await ensureDir(stagingDir)
-    const file = join(stagingDir, token)
-    await removeFileForce(file)
+    // Fresh unpredictable name: never unlink whatever already sits at a
+    // predictable path before writing (audit HS-L2).
+    const file = join(stagingDir, `stage-${process.pid}-${this.instanceTag}-${token}-${randomUUID().slice(0, 8)}.tmp`)
     const written = await copyWithHash(sourcePath, file, this.maxFileBytes)
     return { file, ...written }
   }
@@ -917,7 +1112,7 @@ export class SnapshotStore {
       live = await lstat(filePath)
     } catch (error) {
       if (!isEnoent(error)) {
-        warnings.push(warning('probe-failed', filePath, errorMessage(error)))
+        warnings.push(warning('probe-failed', filePath, sanitizeDetail(error)))
         return notStaged(warnings)
       }
       live = null
@@ -949,7 +1144,7 @@ export class SnapshotStore {
         }
       } catch (error) {
         if (error instanceof OverCapError) return notStaged()
-        warnings.push(warning('copy-failed', filePath, errorMessage(error)))
+        warnings.push(warning('copy-failed', filePath, sanitizeDetail(error)))
         return notStaged(warnings)
       }
     } else {
@@ -1059,7 +1254,7 @@ export class SnapshotStore {
     const latest = state.order[state.order.length - 1] as Checkpoint
     const actions: PlannedAction[] = []
     const skipped: SkippedPath[] = []
-    const failed: { path: string; message: string }[] = []
+    const failed: FailedPath[] = []
     for (const path of Object.keys(latest.files)) {
       let row: FileState | undefined = Object.hasOwn(target.files, path) ? target.files[path] : undefined
       if (row === undefined) row = this.firstRowAfter(state, targetIndex, path)
@@ -1078,7 +1273,7 @@ export class SnapshotStore {
         if (isEnoent(error)) {
           live = null
         } else {
-          failed.push({ path, message: errorMessage(error) })
+          failed.push(failedEntry(path, 'io'))
           continue
         }
       }
@@ -1095,24 +1290,27 @@ export class SnapshotStore {
         actions.push({ path, kind: 'delete', row })
         continue
       }
-      let blobOk = false
-      try {
-        const blobStats = await lstat(this.blobPath(sessionId, row.blob))
-        blobOk = blobStats.isFile() && row.size !== undefined && blobStats.size === row.size
-      } catch {
-        blobOk = false
-      }
+      // Verification channel (T2): size gate first, then streaming hash;
+      // preview and restore share this single notion of blob validity.
+      const blobOk = row.size !== undefined
+        && await verifyBlob(this.blobPath(sessionId, row.blob), row.blob, row.size)
       if (!blobOk) {
         // The live file may already hold the recorded bytes; then there is
         // nothing to restore and no failure to report.
         if (live !== null && live.isFile()) {
-          try {
-            if (await hashFile(path) === row.blob) continue
-          } catch {
-            // fall through to the failure below
+          // Size gate before hashing: a size/cap mismatch cannot hash-match,
+          // so skip the unbounded hash entirely (audit HS-L5).
+          const sizeMatches = row.size !== undefined && live.size === row.size
+          const withinCap = this.maxFileBytes <= 0 || live.size <= this.maxFileBytes
+          if (sizeMatches && withinCap) {
+            try {
+              if (await hashFile(path) === row.blob) continue
+            } catch {
+              // fall through to the failure below
+            }
           }
         }
-        failed.push({ path, message: 'recorded version is missing or has the wrong size' })
+        failed.push(failedEntry(path, 'blob-missing'))
         continue
       }
       if (!await parentStillMatches(path, row.parent)) {
@@ -1135,7 +1333,7 @@ export class SnapshotStore {
         try {
           if (await hashFile(path) === row.blob) continue
         } catch (error) {
-          failed.push({ path, message: errorMessage(error) })
+          failed.push(failedEntry(path, failedCodeOf(error)))
           continue
         }
       }
@@ -1155,12 +1353,11 @@ export class SnapshotStore {
   private async applyRestore(sessionId: string, filePath: string, row: FileState): Promise<void> {
     if (row.blob === null) return // delete actions never reach here
     await ensureDir(dirname(filePath))
-    const temp = `${filePath}.dsh-rewind.tmp`
-    await removeFileForce(temp)
+    const temp = `${filePath}.${process.pid}-${this.instanceTag}.dsh-rewind.tmp`
     try {
-      const copied = await copyExclusive(this.blobPath(sessionId, row.blob), temp)
-      if (row.size !== undefined && copied !== row.size) {
-        throw new Error(`restored size ${copied} does not match recorded size ${row.size}`)
+      const copied = await copyWithHash(this.blobPath(sessionId, row.blob), temp, this.maxFileBytes)
+      if (copied.hash !== row.blob || (row.size !== undefined && copied.size !== row.size)) {
+        throw new BlobCorruptError()
       }
       try {
         await rename(temp, filePath)
@@ -1180,6 +1377,14 @@ export class SnapshotStore {
         if (!retried) throw error
       }
       if (row.mode !== undefined) await chmodBestEffort(filePath, row.mode)
+      if (row.mtimeMs !== undefined) {
+        try {
+          const when = new Date(row.mtimeMs)
+          await utimes(filePath, when, when)
+        } catch {
+          // best effort: mtime restore must not fail a completed restore
+        }
+      }
     } catch (error) {
       try {
         await removeFileForce(temp)
@@ -1194,9 +1399,9 @@ export class SnapshotStore {
    * Delete every blob/staging file not referenced by the retained order or
    * the in-memory staged captures, plus atomic-write temp leftovers.
    */
-  private async gc(sessionId: string, state: SessionState): Promise<StoreWarning[]> {
+  private async gc(sessionId: string, state: SessionState, extraKeepHashes?: readonly string[]): Promise<StoreWarning[]> {
     const warnings: StoreWarning[] = []
-    const keepHashes = new Set<string>()
+    const keepHashes = new Set<string>(extraKeepHashes ?? [])
     for (const checkpoint of state.order) {
       for (const row of Object.values(checkpoint.files)) {
         if (row.blob !== null) keepHashes.add(row.blob)
@@ -1219,10 +1424,12 @@ export class SnapshotStore {
       if (!name.endsWith('.tmp')) continue
       if (!name.startsWith(`${MANIFEST_FILE}.`) && !name.startsWith(`${META_FILE}.`)) continue
       const file = join(dir, name)
+      const pinned = await resolvePinned(this.root, safeSessionId(sessionId), name)
+      if (pinned === null) continue
       try {
-        await removeFileForce(file)
+        await removeFileForce(pinned)
       } catch (error) {
-        warnings.push(warning('remove-failed', file, errorMessage(error)))
+        warnings.push(warning('remove-failed', file, sanitizeDetail(error)))
       }
     }
 
@@ -1238,10 +1445,12 @@ export class SnapshotStore {
     for (const name of stagingEntries) {
       const file = join(stagingDir, name)
       if (keepStaging.has(file)) continue
+      const pinned = await resolvePinned(this.root, safeSessionId(sessionId), STAGING_DIR, name)
+      if (pinned === null) continue
       try {
-        await removePathForce(file, true)
+        await removePathForce(pinned, true)
       } catch (error) {
-        warnings.push(warning('remove-failed', file, errorMessage(error)))
+        warnings.push(warning('remove-failed', file, sanitizeDetail(error)))
       }
     }
     return warnings
@@ -1269,7 +1478,7 @@ export class SnapshotStore {
       try {
         await removeFileForce(full)
       } catch (error) {
-        warnings.push(warning('remove-failed', full, errorMessage(error)))
+        warnings.push(warning('remove-failed', full, sanitizeDetail(error)))
       }
     }
   }

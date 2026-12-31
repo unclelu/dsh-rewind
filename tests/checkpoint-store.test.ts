@@ -3,9 +3,9 @@
  * retention window, load/orphan cleanup and the fail-closed metadata rules.
  * Everything runs against real files under a temporary directory.
  */
-import { link, mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, utimes, writeFile } from 'node:fs/promises'
+import { chmod, link, mkdir, mkdtemp, open, readFile, readdir, rm, stat, symlink, utimes, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { STORE_VERSION_UNSUPPORTED, SnapshotStore, UnknownStoreVersionError, isUnknownStoreVersionError, type Checkpoint, type StoreSession } from '../src/store/index.ts'
 
@@ -14,7 +14,6 @@ import { STORE_VERSION_UNSUPPORTED, SnapshotStore, UnknownStoreVersionError, isU
 // rejects while `copySuffix` matches the destination. Everything else
 // delegates to the real implementation.
 const rmControl = vi.hoisted(() => ({ failuresLeft: 0, targetSuffix: '' }))
-const copyControl = vi.hoisted(() => ({ destSuffix: '' }))
 vi.mock('node:fs/promises', async importOriginal => {
   const actual = await importOriginal<typeof import('node:fs/promises')>()
   return {
@@ -26,12 +25,7 @@ vi.mock('node:fs/promises', async importOriginal => {
       }
       return actual.rm(path, options)
     },
-    copyFile: async (src: string, dest: string, mode?: Parameters<typeof actual.copyFile>[2]) => {
-      if (copyControl.destSuffix !== '' && String(dest).endsWith(copyControl.destSuffix)) {
-        throw new Error('simulated copy failure')
-      }
-      return actual.copyFile(src, dest, mode)
-    },
+    copyFile: async (src: string, dest: string, mode?: Parameters<typeof actual.copyFile>[2]) => actual.copyFile(src, dest, mode),
   }
 })
 
@@ -101,7 +95,6 @@ async function stagingFiles(): Promise<string[]> {
 beforeEach(async () => {
   rmControl.failuresLeft = 0
   rmControl.targetSuffix = ''
-  copyControl.destSuffix = ''
   root = await mkdtemp(join(tmpdir(), 'dsh-rewind-checkpoint-'))
   ws = join(root, 'ws')
   storeRoot = join(root, 'store')
@@ -364,10 +357,19 @@ describe('restore outcome ordering', () => {
     // Plan-time failure: the recorded blob for planFail is gone.
     const blob = (await readCheckpoint('m2')).files[planFail]!.blob!
     await rm(join(storeRoot, sessionId, 'blobs', blob.slice(0, 2), blob))
-    // Execution-time failure: the restore copy onto execFail always refuses.
-    copyControl.destSuffix = 'a-fail-exec.txt.dsh-rewind.tmp'
-
-    const outcome = await store.restoreAfter(sessionId, 'm1')
+    // Execution-time failure: hold execFail open and make its directory
+    // read-only, so the restore onto it refuses at execution time (the
+    // copyFile injection no longer applies — restore writes via streams).
+    const execDir = dirname(execFail)
+    const lockHandle = await open(execFail, 'r+')
+    await chmod(execDir, 0o500)
+    let outcome: Awaited<ReturnType<typeof store.restoreAfter>>
+    try {
+      outcome = await store.restoreAfter(sessionId, 'm1')
+    } finally {
+      await chmod(execDir, 0o700)
+      await lockHandle.close()
+    }
     expect(outcome.skipped).toEqual([
       { path: earlySkip, reason: 'oversized' },
       { path: planSkip, reason: 'oversized' },
@@ -566,7 +568,7 @@ describe('fail-closed metadata', () => {
     await writeFile(join(dir, 'manifest.json'), '{"store":4,"checkpoints":[]}', 'utf8')
     rmControl.targetSuffix = 'meta.json'
     rmControl.failuresLeft = 1
-    await expect(store.loadSession(view(['m1']))).rejects.toThrow('simulated rm failure')
+    await expect(store.loadSession(view(['m1']))).rejects.toThrow('checkpoint store operation failed')
     expect(store.isLoaded(sessionId)).toBe(false)
     const result = await store.loadSession(view(['m1']))
     expect(result.warnings).toContainEqual({ code: 'meta-corrupt', subject: sessionId })
@@ -580,7 +582,7 @@ describe('fail-closed metadata', () => {
     await writeFile(join(dir, 'manifest.json'), '{"store":4,"checkpoints":[]}', 'utf8')
     rmControl.targetSuffix = 'manifest.json'
     rmControl.failuresLeft = 1
-    await expect(store.loadSession(view(['m1']))).rejects.toThrow('simulated rm failure')
+    await expect(store.loadSession(view(['m1']))).rejects.toThrow('checkpoint store operation failed')
     expect(store.isLoaded(sessionId)).toBe(false)
   })
 
@@ -590,7 +592,7 @@ describe('fail-closed metadata', () => {
     await writeFile(join(dir, 'meta.json'), '{"store":"v4","sessionFormat":4}', 'utf8')
     rmControl.targetSuffix = 'meta.json'
     rmControl.failuresLeft = 1
-    await expect(store.loadSession(view(['m1']))).rejects.toThrow('simulated rm failure')
+    await expect(store.loadSession(view(['m1']))).rejects.toThrow('checkpoint store operation failed')
     expect(store.isLoaded(sessionId)).toBe(false)
   })
 })
@@ -628,7 +630,7 @@ describe('linked session directories', () => {
     expect(await readFile(join(outside, 'manifest.json'), 'utf8')).toBe('SENTINEL')
     expect(await readFile(join(outside, 'blobs', 'keep.txt'), 'utf8')).toBe('keep')
     expect(await readFile(join(outside, 'checkpoints', 'keep.txt'), 'utf8')).toBe('keep')
-    await expect(store.createCheckpoints(sessionId, 4, ['m1'])).rejects.toThrow(/symbolic link/)
+    await expect(store.createCheckpoints(sessionId, 4, ['m1'])).rejects.toThrow('checkpoint store operation failed')
   })
 })
 

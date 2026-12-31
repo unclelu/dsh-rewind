@@ -321,12 +321,12 @@ function valueOf(result: Record<string, unknown>): Record<string, unknown> {
   return result['value'] as Record<string, unknown>
 }
 
-describe('v1 health', () => {
+describe('v2 health', () => {
   it('reports the contract major over GET', async () => {
     const h = await harness()
     const { status, result } = await h.api(`${V1}/health`, { method: 'GET' })
     expect(status).toBe(200)
-    expect(result).toEqual({ ok: true, value: { contract: 1 } })
+    expect(result).toEqual({ ok: true, value: { contract: 2 } })
     expect(h.routes.get(`${V1}/health`)?.methods).toEqual(['GET'])
   })
 })
@@ -455,6 +455,16 @@ describe('v1 preview', () => {
     expect(valueOf(result)['files']).toEqual({ available: false, reason: 'store-unsupported' })
   })
 
+  it('reports a refused store root as store-unavailable', async () => {
+    const h = await harness()
+    const session = h.session('preview-refused-store')
+    await mkdir(h.snap, { recursive: true })
+    await writeFile(join(h.snap, 'store-owned.json'), JSON.stringify({ store: 99 }))
+    const first = h.appendUser(session)
+    const { result } = await h.preview(session, first.seq)
+    expect(valueOf(result)['files']).toEqual({ available: false, reason: 'store-unavailable' })
+  })
+
   it('lists oversized paths as skipped, never as changes', async () => {
     const h = await harness()
     const session = h.session('preview-oversized')
@@ -485,7 +495,7 @@ describe('v1 commit', () => {
     const headSeq = session.seq - 1
     const { status, result } = await h.commit(session, { seq: first.seq, headSeq, mode: 'conversation' })
     expect(status).toBe(200)
-    expect(valueOf(result)).toEqual({ conversation: { rewound: true } })
+    expect(valueOf(result)).toEqual({ conversation: { rewound: true }, outcome: 'committed' })
     expect(hasMarker(session)).toBe(true)
     expect(await readFile(file, 'utf8')).toBe('external')
   })
@@ -500,7 +510,7 @@ describe('v1 commit', () => {
       mode: 'conversation',
     })
     expect(status).toBe(200)
-    expect(valueOf(result)).toEqual({ conversation: { rewound: true } })
+    expect(valueOf(result)).toEqual({ conversation: { rewound: true }, outcome: 'committed' })
     expect(hasMarker(session)).toBe(true)
   })
 
@@ -524,6 +534,7 @@ describe('v1 commit', () => {
         skipped: [],
         failed: [],
       },
+      outcome: 'committed',
     })
     expect(await readFile(file, 'utf8')).toBe('original')
     expect(session.seq - 1).toBe(headSeq)
@@ -566,15 +577,15 @@ describe('v1 commit', () => {
     expect(session.seq - 1).toBe(headSeq)
   })
 
-  it('conversation mode cannot be replayed after the marker moves the head', async () => {
+  it('conversation mode replay reconciles to the landed marker', async () => {
     const h = await harness()
     const session = h.session('commit-conversation-repeat')
     const first = await h.runUserStep(session, 'first')
     const headSeq = session.seq - 1
     expect((await h.commit(session, { seq: first.seq, headSeq, mode: 'conversation' })).status).toBe(200)
     const again = await h.commit(session, { seq: first.seq, headSeq, mode: 'conversation' })
-    expect(again.status).toBe(409)
-    expect(errorCode(again.result)).toBe('head-changed')
+    expect(again.status).toBe(200)
+    expect(valueOf(again.result)).toEqual({ conversation: { rewound: true }, outcome: 'committed' })
     const markers = session.snapshotEvents().filter(event => event.type === 'user/message' && event.data.source.kind === 'dsh-rewind')
     expect(markers).toHaveLength(1)
   })
@@ -590,7 +601,7 @@ describe('v1 commit', () => {
     await writeFile(file, 'external')
     const control = makeControl(session, 'running', { whenIdle: async () => {} })
     h.agents.set(session.id, control.agent)
-    const stale = session.seq - 5
+    const stale = Math.max(0, session.seq - 5)
     const { status, result } = await h.commit(session, { seq: first.seq, headSeq: stale, mode: 'both' })
     expect(status).toBe(409)
     expect(errorCode(result)).toBe('head-changed')
@@ -855,6 +866,166 @@ describe('commit store-ensure ordering', () => {
   })
 })
 
+describe('commit transaction semantics (T4/T5)', () => {
+  /** A loaded store stub whose restore behavior the case flips mid-flight. */
+  function transactionStore() {
+    const state = {
+      failRestore: false,
+      noCheckpoint: false,
+      failedRows: [] as readonly { readonly path: string; readonly code: 'io'; readonly message: string }[],
+    }
+    const store = {
+      isLoaded: () => true,
+      isLoadedReadOnly: () => false,
+      loadSession: vi.fn(async () => ({ warnings: [] })),
+      restoreAfter: vi.fn(async () => {
+        if (state.failRestore) throw new Error('simulated restore failure')
+        return { restored: ['/a.txt'], deleted: [], skipped: [], failed: state.failedRows, noCheckpoint: state.noCheckpoint }
+      }),
+      preview: vi.fn(async () => ({
+        files: [{ path: '/a.txt', action: 'restore' as const }],
+        skipped: [],
+        failed: [{ path: '/b.txt', code: 'blob-missing' as const, message: 'gone' }],
+        noCheckpoint: false,
+      })),
+    }
+    return { store, state }
+  }
+
+  /** A two-turn session plus the seq of its first user message. */
+  function turnedSession(id: string) {
+    const session = newSession(SessionId(id))
+    appendTurn(session, 1)
+    appendTurn(session, 2)
+    const first = session.snapshotEvents().find(event => event.type === 'user/message')!
+    return { session, firstSeq: first.seq, headSeq: session.seq - 1 }
+  }
+
+  it('both mode file-phase failure appends no marker and retries to committed', async () => {
+    const { store, state } = transactionStore()
+    const engine = new RewindEngine({ store: store as unknown as SnapshotStore })
+    const { session, firstSeq, headSeq } = turnedSession('txn-both-retry')
+    const control = makeControl(session, 'idle')
+    const before = session.snapshotEvents().length
+    state.failRestore = true
+    const failed = await engine.commit({ agent: control.agent, seq: firstSeq, headSeq, mode: 'both' })
+    expect(failed.ok).toBe(true)
+    if (failed.ok) expect(failed.value).toEqual({ outcome: 'not-committed' })
+    expect(session.snapshotEvents()).toHaveLength(before)
+    expect(hasMarker(session)).toBe(false)
+    state.failRestore = false
+    const retried = await engine.commit({ agent: control.agent, seq: firstSeq, headSeq, mode: 'both' })
+    expect(retried.ok).toBe(true)
+    if (retried.ok) {
+      expect(retried.value.outcome).toBe('committed')
+      expect(retried.value.files).toEqual(expect.objectContaining({ applied: true }))
+    }
+    expect(hasMarker(session)).toBe(true)
+  })
+
+  it('both mode replay reconciles without a second marker', async () => {
+    const { store } = transactionStore()
+    const engine = new RewindEngine({ store: store as unknown as SnapshotStore })
+    const { session, firstSeq, headSeq } = turnedSession('txn-both-replay')
+    const control = makeControl(session, 'idle')
+    const input = { agent: control.agent, seq: firstSeq, headSeq, mode: 'both' as const }
+    expect((await engine.commit(input)).ok).toBe(true)
+    const again = await engine.commit(input)
+    expect(again.ok).toBe(true)
+    if (again.ok) expect(again.value.outcome).toBe('committed')
+    const markers = session.snapshotEvents().filter(event => event.type === 'user/message' && event.data.source.kind === 'dsh-rewind')
+    expect(markers).toHaveLength(1)
+    expect(store.restoreAfter).toHaveBeenCalledTimes(2)
+  })
+
+  it('both mode with an unavailable file effect settles partial with the marker landed', async () => {
+    const { store, state } = transactionStore()
+    state.noCheckpoint = true
+    const engine = new RewindEngine({ store: store as unknown as SnapshotStore })
+    const { session, firstSeq, headSeq } = turnedSession('txn-both-unavailable')
+    const control = makeControl(session, 'idle')
+    const result = await engine.commit({ agent: control.agent, seq: firstSeq, headSeq, mode: 'both' })
+    expect(result.ok).toBe(true)
+    if (result.ok) {
+      expect(result.value.outcome).toBe('partial')
+      expect(result.value.files).toEqual({ applied: false, reason: 'no-checkpoint' })
+    }
+    expect(hasMarker(session)).toBe(true)
+  })
+
+  it('both mode replay with a failing file phase settles partial and keeps one marker', async () => {
+    const { store, state } = transactionStore()
+    const engine = new RewindEngine({ store: store as unknown as SnapshotStore })
+    const { session, firstSeq, headSeq } = turnedSession('txn-both-replay-throw')
+    const control = makeControl(session, 'idle')
+    const input = { agent: control.agent, seq: firstSeq, headSeq, mode: 'both' as const }
+    expect((await engine.commit(input)).ok).toBe(true)
+    state.failRestore = true
+    const again = await engine.commit(input)
+    expect(again.ok).toBe(true)
+    if (again.ok) {
+      expect(again.value.outcome).toBe('partial')
+      expect(again.value.conversation).toEqual({ rewound: true })
+    }
+    const markers = session.snapshotEvents().filter(event => event.type === 'user/message' && event.data.source.kind === 'dsh-rewind')
+    expect(markers).toHaveLength(1)
+  })
+
+  it('files-only commit with failed rows settles as partial', async () => {
+    const { store, state } = transactionStore()
+    state.failedRows = [{ path: '/a.txt', code: 'io', message: 'simulated io failure' }]
+    const engine = new RewindEngine({ store: store as unknown as SnapshotStore })
+    const { session, firstSeq, headSeq } = turnedSession('txn-files-partial')
+    const control = makeControl(session, 'idle')
+    const result = await engine.commit({ agent: control.agent, seq: firstSeq, headSeq, mode: 'files' })
+    expect(result.ok).toBe(true)
+    if (result.ok) {
+      expect(result.value.outcome).toBe('partial')
+      expect(result.value.files).toEqual(expect.objectContaining({ applied: true }))
+    }
+    expect(hasMarker(session)).toBe(false)
+  })
+
+  it('preview binds the head at entry and passes file failures through', async () => {
+    const { store } = transactionStore()
+    const engine = new RewindEngine({ store: store as unknown as SnapshotStore })
+    const { session, firstSeq, headSeq } = turnedSession('txn-preview')
+    const result = await engine.preview({ session, seq: firstSeq })
+    expect(result.ok).toBe(true)
+    if (result.ok) {
+      expect(result.value.headSeq).toBe(headSeq)
+      expect(result.value.files).toEqual({
+        available: true,
+        changes: [{ path: '/a.txt', action: 'restore' }],
+        skipped: [],
+        failed: [{ path: '/b.txt', code: 'blob-missing', message: 'gone' }],
+      })
+    }
+  })
+
+  it('a post-commit sync fault never flips the committed outcome', async () => {
+    const h = await harness()
+    const session = h.session('txn-sync-fault')
+    const first = await h.runUserStep(session, 'first')
+    const file = join(h.ws, 'sync.txt')
+    await writeFile(file, 'original')
+    await h.runTool(session, file, 'edited')
+    await h.runUserStep(session, 'second')
+    await writeFile(file, 'external')
+    const headSeq = session.seq - 1
+    const originalEmit = h.ctx.emit.bind(h.ctx)
+    ;(h.ctx as unknown as { emit: unknown }).emit = async (): Promise<never> => { throw new Error('emit exploded distinctively') }
+    try {
+      const { status, result } = await h.commit(session, { seq: first.seq, headSeq, mode: 'files' })
+      expect(status).toBe(200)
+      expect(valueOf(result)).toEqual(expect.objectContaining({ outcome: 'committed' }))
+      expect(await readFile(file, 'utf8')).toBe('original')
+    } finally {
+      ;(h.ctx as unknown as { emit: unknown }).emit = originalEmit
+    }
+  })
+})
+
 describe('apply_patch checkpoint coverage', () => {
   /** Add a later message, then commit a files-only rewind to `seq`. */
   const rewindTo = async (h: Harness, session: Session, seq: number) => {
@@ -1091,11 +1262,12 @@ describe('v1 error codes', () => {
     if (marker.type !== 'user/message') throw new Error('expected a marker event')
     const definition = rewindMarkerDefinition()
     expect(definition.match['user/message'](marker)).toEqual({ id: marker.data.id, role: 'start' })
+    const seqs = (marker as { sourceEventSeqs?: readonly number[] }).sourceEventSeqs ?? [target.seq]
     const view = definition.buildViewNode({
       start: { event: marker },
-      state: { target: target.seq, marker: marker.seq },
+      state: { target: target.seq, marker: marker.seq, seqs },
     })
-    expect(view?.data.rewind).toEqual({ target: target.seq, marker: marker.seq })
+    expect(view?.data.rewind).toEqual({ target: target.seq, marker: marker.seq, seqs })
   })
 
   it('internal candidates route lists the full surface', async () => {
@@ -1113,7 +1285,7 @@ describe('v1 error codes', () => {
     expect(value.candidates.map(candidate => candidate.seq)).toEqual([second.seq, first.seq])
   })
 
-  it('returns target-missing for unknown, non-user and shadowed seqs', async () => {
+  it('returns target-missing for unknown and non-user seqs, not-on-surface for shadowed ones', async () => {
     const h = await harness()
     const session = h.session('errors-target')
     const first = await h.runUserStep(session, 'first')
@@ -1129,26 +1301,50 @@ describe('v1 error codes', () => {
       surfaceOp: { op: 'replace', startSeq: first.seq as SessionSeq, endSeq: assistantSeq as SessionSeq },
       sourceEventSeqs: [first.seq, second.seq, assistantSeq] as SessionSeq[],
     })
-    for (const seq of [999_999, assistantSeq, first.seq]) {
+    for (const seq of [999_999, assistantSeq]) {
       const { status, result } = await h.preview(session, seq)
       expect(status).toBe(404)
       expect(errorCode(result)).toBe('target-missing')
     }
+    const shadowed = await h.preview(session, first.seq)
+    expect(shadowed.status).toBe(404)
+    expect(errorCode(shadowed.result)).toBe('not-on-surface')
   })
 
-  it('returns target-missing for illegal seq values', async () => {
+  it('returns target-missing for a messageId owned by a non-human user message', async () => {
+    const h = await harness()
+    const session = h.session('errors-nonhuman-id')
+    h.appendUser(session)
+    const injected = createUserMessage({
+      content: [{ type: 'text', text: 'context' }],
+      source: { kind: 'runtime-context' } as never,
+    })
+    session.append('user/message', injected, { surfaceOp: 'append' })
+    const { status, result } = await h.api(`${V1}/preview`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ sessionId: session.id, messageId: injected.id }),
+    })
+    expect(status).toBe(404)
+    expect(errorCode(result)).toBe('target-missing')
+  })
+
+  it('returns bad-request for negative seq/headSeq and target-missing beyond the log', async () => {
     const h = await harness()
     const session = h.session('errors-illegal-seq')
-    h.appendUser(session)
+    const user = h.appendUser(session)
     const negative = await h.commit(session, { seq: -1, headSeq: session.seq - 1, mode: 'conversation' })
-    expect(negative.status).toBe(404)
-    expect(errorCode(negative.result)).toBe('target-missing')
+    expect(negative.status).toBe(400)
+    expect(errorCode(negative.result)).toBe('bad-request')
+    const negativeHead = await h.commit(session, { seq: user.seq, headSeq: -1, mode: 'conversation' })
+    expect(negativeHead.status).toBe(400)
+    expect(errorCode(negativeHead.result)).toBe('bad-request')
     const maxSafe = await h.commit(session, { seq: Number.MAX_SAFE_INTEGER, headSeq: session.seq - 1, mode: 'conversation' })
     expect(maxSafe.status).toBe(404)
     expect(errorCode(maxSafe.result)).toBe('target-missing')
     const previewNegative = await h.preview(session, -1)
-    expect(previewNegative.status).toBe(404)
-    expect(errorCode(previewNegative.result)).toBe('target-missing')
+    expect(previewNegative.status).toBe(400)
+    expect(errorCode(previewNegative.result)).toBe('bad-request')
   })
 
   it('returns internal for an unexpected registry fault', async () => {
@@ -1259,7 +1455,7 @@ describe('v1 error codes', () => {
     }
   })
 
-  it('engine sanitizes unexpected store faults but logs the original', async () => {
+  it('engine degrades only the file segment on unexpected store faults', async () => {
     const logs: string[] = []
     const store = {
       isLoaded: () => true,
@@ -1270,11 +1466,10 @@ describe('v1 error codes', () => {
     appendTurn(session, 1)
     const first = session.snapshotEvents().find(event => event.type === 'user/message')!
     const result = await engine.preview({ session, seq: first.seq })
-    expect(result.ok).toBe(false)
-    if (!result.ok) {
-      expect(result.code).toBe('internal')
-      expect(result.message).toBe('internal error')
-      expect(result.message).not.toContain('store preview exploded distinctively')
+    expect(result.ok).toBe(true)
+    if (result.ok) {
+      expect(result.value.files).toEqual({ available: false, reason: 'store-unavailable' })
+      expect(result.value.withdraw.text).toContain('question 1')
     }
     expect(logs.join('\n')).toContain('store preview exploded distinctively')
   })

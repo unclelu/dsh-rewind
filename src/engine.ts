@@ -21,7 +21,9 @@ import { REWIND_MARKER_CONTENT, REWIND_MARKER_SOURCE } from './marker.ts'
 import { isHumanUserMessageEvent, planRewind, RewindError, type RewindPlan } from './rewind.ts'
 import {
   SnapshotStore,
+  isStoreRefusedError,
   isUnknownStoreVersionError,
+  type FailedCode,
   type RestoreOutcome,
   type SkippedPath,
   type StoreSession,
@@ -29,13 +31,13 @@ import {
 import { formatStoreWarning } from './store-warnings.ts'
 
 /** The contract's major version, reported by `GET /v1/health`. */
-export const CONTRACT_VERSION = 1
+export const CONTRACT_VERSION = 2
 
 /** Which of the two effects a commit executes. */
 export type RewindMode = 'conversation' | 'files' | 'both'
 
 /** Why the file effect cannot run for the target. */
-export type AvailabilityReason = 'no-checkpoint' | 'store-unsupported'
+export type AvailabilityReason = 'no-checkpoint' | 'store-unsupported' | 'store-unavailable'
 
 /** Contract vocabulary for a path the file effect leaves alone. */
 export type ContractSkipReason = 'oversized' | 'parent-changed' | 'unsafe' | 'missing'
@@ -43,6 +45,7 @@ export type ContractSkipReason = 'oversized' | 'parent-changed' | 'unsafe' | 'mi
 /** Contract vocabulary for an expected failure. */
 export type EngineErrorCode =
   | 'target-missing'
+  | 'not-on-surface'
   | 'head-changed'
   | 'turn-running'
   | 'commit-in-flight'
@@ -54,9 +57,10 @@ export interface ContractSkipped {
   readonly reason: ContractSkipReason
 }
 
-/** One failed file write, with the raw error text (not stable). */
+/** One failed file write, with a stable code and sanitized message. */
 export interface ContractFailed {
   readonly path: string
+  readonly code: FailedCode
   readonly message: string
 }
 
@@ -75,6 +79,7 @@ export type FilesPreview =
     /** Disk changes the commit would apply, sorted by path. */
     readonly changes: readonly { readonly path: string; readonly action: 'restore' | 'delete' }[]
     readonly skipped: readonly ContractSkipped[]
+    readonly failed: readonly ContractFailed[]
   }
   | { readonly available: false; readonly reason: AvailabilityReason }
 
@@ -96,10 +101,25 @@ export type FilesCommit =
   }
   | { readonly applied: false; readonly reason: AvailabilityReason }
 
+/** How a commit settled: fully, with file failures left behind, or not at all. */
+export type CommitOutcome = 'committed' | 'partial' | 'not-committed'
+
 /** Result of `commit`: only the requested effects are present. */
 export interface CommitValue {
   readonly conversation?: { readonly rewound: true }
   readonly files?: FilesCommit
+  readonly outcome: CommitOutcome
+}
+
+/** Outcome of a files-only commit, whose segment has no marker to land. */
+function filesOutcome(files: FilesCommit): CommitOutcome {
+  if (!files.applied) return 'not-committed'
+  return files.failed.length > 0 ? 'partial' : 'committed'
+}
+
+/** Outcome of a `both` commit whose marker landed: any file shortfall is `partial`. */
+function bothOutcome(files: FilesCommit): CommitOutcome {
+  return !files.applied || files.failed.length > 0 ? 'partial' : 'committed'
 }
 
 /** One expected engine failure. Unexpected throws become `internal`. */
@@ -150,7 +170,7 @@ export function seqOfUserMessage(events: readonly SessionEvent[], messageId: str
   // Clicks target recent messages far more often than old ones.
   for (let index = events.length - 1; index >= 0; index--) {
     const event = events[index]!
-    if (event.type === 'user/message' && event.data.id === messageId) return event.seq
+    if (isHumanUserMessageEvent(event) && event.data.id === messageId) return event.seq
   }
   return undefined
 }
@@ -170,11 +190,26 @@ export async function ensureStoreSession(
   session: Session,
   log: (message: string) => void,
 ): Promise<void> {
-  if (store.isLoaded(session.id)) return
+  if (store.isLoaded(session.id) && store.isLoadedReadOnly(session.id) !== true) return
   // The message ids are a pre-load snapshot by design: the store refuses every
   // checkpoint write until this load completes (`assertUsable`), so a message
   // appended in the meantime cannot own one. The id prune drops only orphans.
   const { warnings } = await store.loadSession(await storeSessionOf(session))
+  for (const warning of warnings) log(`[dsh-rewind] ${formatStoreWarning(warning)}`)
+}
+
+/**
+ * Load through the zero-write variant for preview paths: describing a rewind
+ * must never discard, rewrite or garbage-collect the store. A later writable
+ * ensure reloads the state before writing.
+ */
+export async function ensureStoreSessionReadOnly(
+  store: SnapshotStore,
+  session: Session,
+  log: (message: string) => void,
+): Promise<void> {
+  if (store.isLoaded(session.id)) return
+  const { warnings } = await store.loadSession(await storeSessionOf(session), { readOnly: true })
   for (const warning of warnings) log(`[dsh-rewind] ${formatStoreWarning(warning)}`)
 }
 
@@ -259,10 +294,22 @@ function planOf(events: readonly SessionEvent[], session: Session, seq: number):
     return planRewind(events, session.surface.nodes, seq)
   } catch (error) {
     if (error instanceof RewindError) {
-      throw new EngineFailureError('target-missing', error.message)
+      throw new EngineFailureError(error.code === 'not-on-surface' ? 'not-on-surface' : 'target-missing', error.message)
     }
     throw error
   }
+}
+
+/**
+ * Whether `event` is a landed rewind marker already covering `seq`: the
+ * retry-reconciliation key (the append cites every shadowed seq).
+ */
+function coversRewindTarget(event: SessionEvent, seq: number): boolean {
+  if (event.type !== 'user/message') return false
+  const source = (event.data as { readonly source?: { readonly kind?: unknown } }).source
+  if (source?.kind !== REWIND_MARKER_SOURCE.kind) return false
+  const seqs = (event as { readonly sourceEventSeqs?: unknown }).sourceEventSeqs
+  return Array.isArray(seqs) && seqs.includes(seq)
 }
 
 /** The mount's rewind engine: per-session commit exclusion plus the two operations. */
@@ -285,14 +332,25 @@ export class RewindEngine {
     readonly session: Session
     readonly seq: number
   }): Promise<EngineResult<PreviewValue>> {
+    // Bind the reported head to the snapshot entering preview, before any
+    // await can move it: the plan and the head then describe one instant.
+    const headSeq = input.session.seq - 1
     try {
       const events = await readLog(input.session)
       const plan = planOf(events, input.session, input.seq)
-      const files = await this.previewFiles(input.session, targetMessageIdOf(events, plan.targetSeq))
+      let files: FilesPreview
+      try {
+        files = await this.previewFiles(input.session, targetMessageIdOf(events, plan.targetSeq))
+      } catch (error) {
+        // Segment isolation: a file-store fault degrades only the file
+        // segment; the conversation withdrawal comes from the log alone.
+        this.log(`[dsh-rewind] file preview failed: ${error instanceof Error ? error.message : String(error)}`)
+        files = { available: false, reason: 'store-unavailable' }
+      }
       return {
         ok: true,
         value: {
-          headSeq: input.session.seq - 1,
+          headSeq,
           withdraw: withdrawOf(events, plan.targetSeq),
           files,
         },
@@ -309,6 +367,10 @@ export class RewindEngine {
    * await quiescence BEFORE planning the surface. A mismatch causes neither a
    * write nor a cancellation; planning after the wait lets the marker cover
    * surface events an in-flight tool appends during cancellation.
+   * In `both` mode the file effect lands before the marker append (the commit
+   * point), so a file-phase failure is `not-committed` with the surface
+   * untouched, and a retried commit whose marker already landed reconciles
+   * instead of failing `head-changed`.
    */
   async commit(input: {
     readonly agent: Agent
@@ -331,6 +393,14 @@ export class RewindEngine {
       try {
         const head = session.seq - 1
         if (head !== input.headSeq) {
+          // Idempotent retry: a commit whose marker already landed (e.g. the
+          // client timed out after the commit point) reconciles to its prior
+          // outcome instead of dead-ending. Files-only commits append no
+          // marker, so they keep the plain refusal.
+          if (mode !== 'files') {
+            const reconciled = await this.priorCommitOutcome(session, input.seq, mode)
+            if (reconciled !== undefined) return reconciled
+          }
           throw new EngineFailureError('head-changed', `session head is ${head}, expected ${input.headSeq}`)
         }
         if (mode === 'files') {
@@ -346,10 +416,8 @@ export class RewindEngine {
           if (agent.status !== 'idle') {
             throw new EngineFailureError('turn-running', 'the turn is still running')
           }
-          return {
-            ok: true,
-            value: { files: await this.commitFiles(session, targetMessageIdOf(events, plan.targetSeq)) },
-          }
+          const files = await this.commitFiles(session, targetMessageIdOf(events, plan.targetSeq))
+          return { ok: true, value: { files, outcome: filesOutcome(files) } }
         }
         // In `both` mode the store ensure must succeed before the running
         // turn is cancelled (irreversible) or any write happens, so a store
@@ -370,6 +438,19 @@ export class RewindEngine {
         const plan = planOf(events, session, input.seq)
         const messageId = targetMessageIdOf(events, plan.targetSeq)
         dropPendingSteering(agent)
+        // `both` lands the file effect FIRST: the marker append below is the
+        // commit point, so a file-phase failure reports `not-committed` with
+        // the conversation surface untouched (retryable) instead of a landed
+        // marker surfacing as `internal`.
+        let files: FilesCommit | undefined
+        if (mode === 'both') {
+          try {
+            files = await this.commitFiles(session, messageId)
+          } catch (error) {
+            this.log(`[dsh-rewind] both-mode file phase failed before the marker; commit not landed: ${error instanceof Error ? error.message : String(error)}`)
+            return { ok: true, value: { outcome: 'not-committed' } }
+          }
+        }
         session.append('user/message', buildMarker(), {
           surfaceOp: {
             op: 'replace',
@@ -380,7 +461,8 @@ export class RewindEngine {
         })
         const value: CommitValue = {
           conversation: { rewound: true as const },
-          ...(mode === 'conversation' ? {} : { files: await this.commitFiles(session, messageId) }),
+          ...(files !== undefined ? { files } : {}),
+          outcome: files !== undefined ? bothOutcome(files) : 'committed',
         }
         return { ok: true, value }
       } finally {
@@ -388,6 +470,39 @@ export class RewindEngine {
       }
     } catch (error) {
       return this.failure(error)
+    }
+  }
+
+  /**
+   * Reconcile a retried conversation/both commit whose marker already
+   * landed: the file effect re-runs idempotently and the marker is never
+   * appended twice. Undefined when no landed marker covers the target.
+   */
+  private async priorCommitOutcome(
+    session: Session,
+    seq: number,
+    mode: RewindMode,
+  ): Promise<EngineResult<CommitValue> | undefined> {
+    const events = await readLog(session)
+    if (!events.some(event => coversRewindTarget(event, seq))) return undefined
+    if (mode === 'conversation') {
+      return { ok: true, value: { conversation: { rewound: true }, outcome: 'committed' } }
+    }
+    let files: FilesCommit | undefined
+    try {
+      files = await this.commitFiles(session, targetMessageIdOf(events, seq))
+    } catch (error) {
+      // The marker already landed, so a file-phase throw cannot un-land it:
+      // the replay settles `partial` (conversation effective, files failed).
+      this.log(`[dsh-rewind] replay file phase failed after the marker: ${error instanceof Error ? error.message : String(error)}`)
+    }
+    return {
+      ok: true,
+      value: {
+        conversation: { rewound: true },
+        ...(files !== undefined ? { files } : {}),
+        outcome: files !== undefined ? bothOutcome(files) : 'partial',
+      },
     }
   }
 
@@ -408,7 +523,7 @@ export class RewindEngine {
   /** Describe the file effect for one target, including why it cannot run. */
   private async previewFiles(session: Session, messageId: string | undefined): Promise<FilesPreview> {
     if (messageId === undefined) return { available: false, reason: 'no-checkpoint' }
-    await ensureStoreSession(this.deps.store, session, this.log)
+    await ensureStoreSessionReadOnly(this.deps.store, session, this.log)
     try {
       const preview = await this.deps.store.preview(session.id, messageId)
       // A missing checkpoint is a per-target fact: never derive the reason from
@@ -418,11 +533,16 @@ export class RewindEngine {
         available: true,
         changes: preview.files,
         skipped: preview.skipped.map(contractSkip),
+        failed: preview.failed,
       }
     } catch (error) {
       if (isUnknownStoreVersionError(error)) {
         this.log(`[dsh-rewind] checkpoint store v${error.version} is newer than this plugin understands; file preview skipped`)
         return { available: false, reason: 'store-unsupported' }
+      }
+      if (isStoreRefusedError(error)) {
+        this.log('[dsh-rewind] checkpoint store root refused; file preview skipped')
+        return { available: false, reason: 'store-unavailable' }
       }
       throw error
     }
@@ -439,6 +559,10 @@ export class RewindEngine {
       if (isUnknownStoreVersionError(error)) {
         this.log(`[dsh-rewind] checkpoint store v${error.version} is newer than this plugin understands; file restore skipped`)
         return { applied: false, reason: 'store-unsupported' }
+      }
+      if (isStoreRefusedError(error)) {
+        this.log('[dsh-rewind] checkpoint store root refused; file restore skipped')
+        return { applied: false, reason: 'store-unavailable' }
       }
       throw error
     }

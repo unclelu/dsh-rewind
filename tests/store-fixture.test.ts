@@ -28,6 +28,7 @@ it('reads and plans a v4 store fixture without rewriting it', async () => {
     expect(preview).toEqual({
       files: [{ path: `${workspace}/notes.txt`, action: 'restore' }],
       skipped: [],
+      failed: [],
       noCheckpoint: false,
     })
   } finally {

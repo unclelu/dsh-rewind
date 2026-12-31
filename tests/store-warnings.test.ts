@@ -7,6 +7,13 @@ it('renders a known store warning', () => {
     .toBe('checkpoint metadata missing for s1; discarded new storage')
 })
 
+it('renders the quarantine and refusal warnings', () => {
+  expect(formatStoreWarning({ code: 'checkpoint-quarantined', subject: 's1', detail: '1 checkpoint(s) rejected' }))
+    .toBe('checkpoint storage for s1 partially quarantined: 1 checkpoint(s) rejected')
+  expect(formatStoreWarning({ code: 'store-refused', subject: 's1', detail: 'root marker unreadable or newer' }))
+    .toBe('checkpoint storage for s1 refused: root marker unreadable or newer')
+})
+
 it('falls back for an unknown warning code instead of throwing', () => {
   const warning = { code: 'future-code' as StoreWarning['code'], subject: 'p', detail: 'why' }
   expect(formatStoreWarning(warning)).toBe('checkpoint warning future-code for p: why')

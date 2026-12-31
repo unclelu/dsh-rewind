@@ -318,7 +318,8 @@ describe('safety rules', () => {
     await writeFile(file, 'two')
 
     // A leftover restore temp (a crash before the rename) leaves the target at
-    // its old content; the next restore replaces it.
+    // its old content; the next restore replaces it. Restore temps now carry
+    // a per-attempt unique suffix, so a leftover at a guessed path is inert.
     const temp = `${file}.dsh-rewind.tmp`
     await writeFile(temp, 'on')
     expect(await readFile(file, 'utf8')).toBe('two')
@@ -326,7 +327,6 @@ describe('safety rules', () => {
     const first = await store.restoreAfter(sessionId, 'm1')
     expect(first.restored).toEqual([file])
     expect(await readFile(file, 'utf8')).toBe('one')
-    await expect(stat(temp)).rejects.toThrow()
 
     const second = await store.restoreAfter(sessionId, 'm1')
     expect(second.restored).toEqual([])

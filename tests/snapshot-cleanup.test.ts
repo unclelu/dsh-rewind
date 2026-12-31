@@ -10,9 +10,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { DEFAULT_MAX_FILE_BYTES, SnapshotStore } from '../src/store/index.ts'
 import { DEFAULT_FILE_CHECKPOINTING_ENABLED, Config } from '../src/index.ts'
 import {
+  claimAutoCleanup,
   DEFAULT_CLEANUP_CONFIG,
   DEFAULT_MAX_AGE_DAYS,
   runAutoCleanupCheck,
+  type AutoCleanupGate,
   type CleanupConfig,
 } from '../src/snapshot-cleanup.ts'
 
@@ -36,15 +38,18 @@ describe('runAutoCleanupCheck', () => {
   })
   const enabled = (): { ok: true; config: CleanupConfig } => ({ ok: true, config: { enabled: true, maxAgeDays: 30 } })
 
-  /** One idle session directory: a legacy anchor whose members are 40 days old. */
+  /** One idle owned session directory whose members are 40 days old. */
   async function seedStale(sessionId: string): Promise<void> {
     const anchor = join(snapRoot(), sessionId, '1')
     await mkdir(anchor, { recursive: true })
     const file = join(anchor, 'x.json')
     await writeFile(file, '{}', 'utf8')
+    const meta = join(snapRoot(), sessionId, 'meta.json')
+    await writeFile(meta, JSON.stringify({ store: 4, sessionFormat: 4 }), 'utf8')
     const t = new Date(Date.now() - 40 * day)
     await utimes(file, t, t)
     await utimes(anchor, t, t)
+    await utimes(meta, t, t)
     await utimes(join(snapRoot(), sessionId), t, t)
   }
 
@@ -69,6 +74,14 @@ describe('runAutoCleanupCheck', () => {
     await runAutoCleanupCheck({ ...deps({ ok: false, error: 'config file is not valid JSON' }), log }, 'active')
     expect(log).toHaveBeenCalled()
     await expect(staleExists('old')).resolves.toBe(true) // nothing deleted
+  })
+
+  it('never sweeps for a non-integer maxAgeDays even when enabled', async () => {
+    await seedStale('old')
+    const log = vi.fn()
+    await runAutoCleanupCheck({ ...deps({ ok: true, config: { enabled: true, maxAgeDays: 2.5 } }), log }, 'active')
+    expect(log).toHaveBeenCalled()
+    await expect(staleExists('old')).resolves.toBe(true)
   })
 
   it('treats a missing config as the safe default (disabled)', async () => {
@@ -103,7 +116,7 @@ describe('runAutoCleanupCheck', () => {
     await expect(staleExists('old')).resolves.toBe(true)
   })
 
-  it('lets an in-flight prune finish when the mount aborts during it', async () => {
+  it('stops the sweep when the mount aborts during the prune', async () => {
     await seedStale('old')
     const abort = new AbortController()
     const base = deps(enabled())
@@ -117,7 +130,32 @@ describe('runAutoCleanupCheck', () => {
         },
       },
     }, 'active')
-    await expect(staleExists('old')).resolves.toBe(false) // the sweep itself ran
+    await expect(staleExists('old')).resolves.toBe(true) // aborted sweep deletes nothing
+  })
+})
+
+describe('claimAutoCleanup', () => {
+  const on = (maxAgeDays: number): CleanupConfig => ({ enabled: true, maxAgeDays })
+
+  it('a disabled policy never consumes the claim', () => {
+    const gate: AutoCleanupGate = { checkedKey: null }
+    expect(claimAutoCleanup(gate, { enabled: false, maxAgeDays: 30 })).toBe(false)
+    expect(gate.checkedKey).toBeNull()
+    expect(claimAutoCleanup(gate, on(30))).toBe(true)
+  })
+
+  it('an invalid age never consumes the claim', () => {
+    const gate: AutoCleanupGate = { checkedKey: null }
+    expect(claimAutoCleanup(gate, on(2.5))).toBe(false)
+    expect(gate.checkedKey).toBeNull()
+  })
+
+  it('claims once per policy value and re-arms when the policy changes', () => {
+    const gate: AutoCleanupGate = { checkedKey: null }
+    expect(claimAutoCleanup(gate, on(30))).toBe(true)
+    expect(claimAutoCleanup(gate, on(30))).toBe(false)
+    expect(claimAutoCleanup(gate, on(7))).toBe(true)
+    expect(claimAutoCleanup(gate, on(7))).toBe(false)
   })
 })
 

@@ -80,6 +80,17 @@ export function serializeMeta(meta: StoreMeta): string {
   return JSON.stringify({ store: meta.store, sessionFormat: meta.sessionFormat })
 }
 
+/** Parse the store-root ownership marker (`store-owned.json`); null when invalid. */
+export function parseRootMarker(raw: unknown): number | null {
+  if (!isRecord(raw)) return null
+  return safePositiveInteger(raw.store)
+}
+
+/** Serialize the store-root ownership marker. */
+export function serializeRootMarker(store: number): string {
+  return JSON.stringify({ store })
+}
+
 function parseFileState(raw: unknown): FileState | null {
   if (!isRecord(raw)) return null
   const v = safePositiveInteger(raw.v)
@@ -155,6 +166,55 @@ export function parseManifest(raw: unknown): Manifest | null {
     checkpoints.push(checkpoint)
   }
   return { store: CURRENT_STORE_VERSION, checkpoints }
+}
+
+/** Result of lenient manifest parsing: accepted checkpoints plus quarantine stats. */
+export interface ManifestParseResult {
+  readonly manifest: Manifest | null
+  readonly rejectedCheckpoints: number
+  /** Blob names harvested from rejected entries, kept out of GC. */
+  readonly rejectedBlobHashes: readonly string[]
+}
+
+function harvestBlobHashes(raw: unknown): string[] {
+  if (!isRecord(raw) || !isRecord(raw.files)) return []
+  const hashes: string[] = []
+  for (const value of Object.values(raw.files)) {
+    if (isRecord(value) && typeof value.blob === 'string' && BLOB_NAME_RE.test(value.blob)) {
+      hashes.push(value.blob)
+    }
+  }
+  return hashes
+}
+
+/**
+ * Lenient `manifest.json` parse: structurally invalid checkpoints are
+ * quarantined (skipped and counted) instead of failing the whole table.
+ * A wholly unusable top level (non-record, wrong store version, non-array
+ * checkpoints) still yields `manifest: null` for wholesale handling.
+ */
+export function parseManifestLenient(raw: unknown): ManifestParseResult {
+  const empty = { rejectedCheckpoints: 0, rejectedBlobHashes: [] as readonly string[] }
+  if (!isRecord(raw)) return { manifest: null, ...empty }
+  if (raw.store !== CURRENT_STORE_VERSION) return { manifest: null, ...empty }
+  if (!Array.isArray(raw.checkpoints)) return { manifest: null, ...empty }
+  const checkpoints: Checkpoint[] = []
+  const rejectedBlobHashes: string[] = []
+  let rejectedCheckpoints = 0
+  for (const entry of raw.checkpoints) {
+    const checkpoint = parseCheckpoint(entry)
+    if (checkpoint === null) {
+      rejectedCheckpoints += 1
+      rejectedBlobHashes.push(...harvestBlobHashes(entry))
+      continue
+    }
+    checkpoints.push(checkpoint)
+  }
+  return {
+    manifest: { store: CURRENT_STORE_VERSION, checkpoints },
+    rejectedCheckpoints,
+    rejectedBlobHashes,
+  }
 }
 
 /** Serialize `manifest.json`. Undefined optional fields are omitted. */

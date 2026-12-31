@@ -35,6 +35,47 @@ export interface UnknownStoreVersionFailure {
   readonly source: string
 }
 
+/** Stable machine code for a refused store root. */
+export const STORE_REFUSED = 'store-refused'
+
+/** Thrown when the store root itself is refused (unreadable or newer root marker). */
+export class StoreRefusedError extends Error {
+  readonly code = STORE_REFUSED
+
+  constructor() {
+    super('checkpoint store root is refused')
+    this.name = 'StoreRefusedError'
+  }
+}
+
+/** Whether a value is the store's refused-root failure. */
+export function isStoreRefusedError(error: unknown): boolean {
+  if (typeof error !== 'object' || error === null) return false
+  return (error as { code?: unknown }).code === STORE_REFUSED
+}
+
+/** Stable machine code for a sanitized store I/O failure. */
+export const STORE_IO = 'store-io'
+
+/**
+ * Sanitized replacement for uncoded store failures: the facade throws this
+ * instead of leaking raw system error text (paths, `ENOENT`, …) to callers.
+ */
+export class StoreIoError extends Error {
+  readonly code = STORE_IO
+
+  constructor() {
+    super('checkpoint store operation failed')
+    this.name = 'StoreIoError'
+  }
+}
+
+/** Whether a value is the store's sanitized I/O failure. */
+export function isStoreIoError(error: unknown): boolean {
+  if (typeof error !== 'object' || error === null) return false
+  return (error as { code?: unknown }).code === STORE_IO
+}
+
 /** Whether a value is the store's unsupported-version failure. */
 export function isUnknownStoreVersionError(error: unknown): error is UnknownStoreVersionFailure {
   if (typeof error !== 'object' || error === null) return false
@@ -83,12 +124,22 @@ export interface FileImpact {
   readonly action: 'restore' | 'delete'
 }
 
+/** Stable machine code for one path's restore failure. */
+export type FailedCode = 'blob-corrupt' | 'blob-missing' | 'oversized' | 'io'
+
+/** One path the restore tried and failed, with a sanitized message. */
+export interface FailedPath {
+  readonly path: string
+  readonly code: FailedCode
+  readonly message: string
+}
+
 /** Result of one restore pass; `noCheckpoint` means no file operation ran. */
 export interface RestoreOutcome {
   readonly restored: string[]
   readonly deleted: string[]
   readonly skipped: SkippedPath[]
-  readonly failed: { readonly path: string; readonly message: string }[]
+  readonly failed: FailedPath[]
   readonly noCheckpoint: boolean
 }
 
@@ -100,6 +151,12 @@ export interface PruneStaleReport {
   readonly kept: number
   readonly remainingBytes: number
   readonly skippedActive: number
+  /** Stale candidates left in place by the ownership gate. */
+  readonly skippedForeign: number
+  /** Candidates whose removal failed; the sweep continued past them. */
+  readonly failed: number
+  /** True when the caller's signal stopped the sweep early. */
+  readonly aborted: boolean
   readonly dryRun: boolean
 }
 
@@ -117,13 +174,15 @@ export type StoreWarningCode =
   | 'copy-failed'
   | 'remove-failed'
   | 'session-dir-link'
+  | 'checkpoint-quarantined'
+  | 'store-refused'
 
 /** One store warning: a stable code plus the raw subject/detail it refers to. */
 export interface StoreWarning {
   readonly code: StoreWarningCode
   /** The path, file name or session id the warning refers to. */
   readonly subject: string
-  /** Raw error text or diagnostic value; never localized. */
+  /** Diagnostic value (codes and numbers only, never paths); never localized. */
   readonly detail?: string
 }
 
@@ -140,4 +199,6 @@ export interface StoreSession {
 export interface SnapshotStoreOptions {
   /** Per-file cap in bytes; `<= 0` disables it. */
   readonly maxFileBytes?: number
+  /** Sync manifest commit points before rename (default `true`). */
+  readonly fsyncCommits?: boolean
 }

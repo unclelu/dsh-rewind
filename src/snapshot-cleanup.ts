@@ -45,9 +45,34 @@ export interface CleanupSettings {
   readonly autoCleanupMaxAgeDays: Volatile<number>
 }
 
+/** One mount's lazy auto-cleanup latch, keyed by the claimed policy. */
+export interface AutoCleanupGate {
+  /** Policy key of the last claimed sweep, or null when never claimed. */
+  checkedKey: string | null
+}
+
+/** Stable identity of one resolved policy value, for gate claims. */
+export function autoCleanupPolicyKey(config: CleanupConfig): string {
+  return `${config.enabled}:${config.maxAgeDays}`
+}
+
+/**
+ * Claim this mount's once-per-policy sweep. A disabled or invalid-age
+ * policy never consumes the claim (activation can still sweep later), and
+ * any policy change (including `maxAgeDays`) re-arms the gate (audit EC-M1).
+ * @returns whether the caller should run the sweep now.
+ */
+export function claimAutoCleanup(gate: AutoCleanupGate, config: CleanupConfig): boolean {
+  if (!config.enabled || !Number.isInteger(config.maxAgeDays) || config.maxAgeDays <= 0) return false
+  const key = autoCleanupPolicyKey(config)
+  if (gate.checkedKey === key) return false
+  gate.checkedKey = key
+  return true
+}
+
 /** The slice of a store `runAutoCleanupCheck` needs (pruneStale). */
 export interface AutoCleanupPruner {
-  pruneStale(opts: { keepActiveId?: string; maxAgeDays: number; dryRun?: boolean }): Promise<unknown>
+  pruneStale(opts: { keepActiveId?: string; maxAgeDays: number; dryRun?: boolean; signal?: AbortSignal }): Promise<unknown>
 }
 
 /**
@@ -88,8 +113,12 @@ export async function runAutoCleanupCheck(
       return
     }
     if (!loaded.config.enabled) return
+    if (!Number.isInteger(loaded.config.maxAgeDays) || loaded.config.maxAgeDays <= 0) {
+      deps.log(`[dsh-rewind] snapshot cleanup maxAgeDays invalid (${loaded.config.maxAgeDays}); auto-cleanup skipped`)
+      return
+    }
     if (isAborted(deps.signal)) return
-    await deps.pruner.pruneStale({ keepActiveId: sessionId, maxAgeDays: loaded.config.maxAgeDays })
+    await deps.pruner.pruneStale({ keepActiveId: sessionId, maxAgeDays: loaded.config.maxAgeDays, signal: deps.signal })
   } catch (error) {
     deps.log(`[dsh-rewind] snapshot auto-cleanup failed: ${error instanceof Error ? error.message : String(error)}`)
   }
