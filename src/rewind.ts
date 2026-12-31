@@ -24,7 +24,7 @@ export type RewindErrorCode =
   | 'not-a-user-message'
   | 'not-on-surface'
 
-/** A typed rewind failure. The host renders `code` into user-facing copy. */
+/** A typed rewind failure. */
 export class RewindError extends Error {
   constructor(
     readonly code: RewindErrorCode,
@@ -126,9 +126,6 @@ export function listRewindCandidates(
   const candidates: RewindCandidate[] = []
   for (let i = events.length - 1; i >= 0 && candidates.length < limit; i--) {
     const event = events[i]!
-    // Only HUMAN user messages are candidates: injected context / compaction
-    // checkpoints ride `user/message` with a non-`'user'` source and must not
-    // appear as rewind targets.
     if (!isHumanUserMessageEvent(event)) continue
     if (!surfaceIndexes.has(event.seq)) continue
     candidates.push({
@@ -157,9 +154,6 @@ export function planRewind(
   if (targetEvent === undefined) {
     throw new RewindError('not-a-user-message', `no session event at seq ${targetSeq}`)
   }
-  // Only a HUMAN user message is a valid rewind boundary: injected
-  // context / compaction checkpoints arrive as `user/message` with a
-  // non-`'user'` source and must not be rewindable.
   if (!isHumanUserMessageEvent(targetEvent)) {
     throw new RewindError(
       'not-a-user-message',

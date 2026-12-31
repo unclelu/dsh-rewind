@@ -48,13 +48,13 @@ interface ComposerDraftWriter {
 }
 
 /**
- * Write `text` into the Lexical `contenteditable` composer
- * (`[data-composer-input]`) through the native editing pipeline: set a
- * full-content selection, then `insertText`. That fires `beforeinput`, which
- * the harness's plain-text Lexical editor adopts into its model, exactly like
- * a user typing. Falls back to a direct text-node write when `execCommand` is
- * unavailable (non-Chromium only); best-effort. This is the DOM fallback of
- * the composer write (the primary channel is the `setDraft` facade).
+ * Write `text` into the Lexical `contenteditable` composer through the native
+ * editing pipeline: set a full-content selection, then `insertText`. That fires
+ * `beforeinput`, which the harness's plain-text Lexical editor adopts into its
+ * model, exactly like a user typing. Falls back to a direct text-node write
+ * when `execCommand` is unavailable (non-Chromium only); best-effort. This is
+ * the DOM fallback of the composer write (the primary channel is the `setDraft`
+ * facade).
  */
 function fillComposerEditable(text: string, sessionId: string): boolean {
   const editable = composerSurface(sessionId)
@@ -172,9 +172,6 @@ export async function runRewindAndFill(
   if (result.value.files?.applied === false) {
     rewindLog.warn('refill', `file effect unavailable for ${target}: ${result.value.files.reason}`)
   }
-  // The refill below is scoped to the origin session's composer by
-  // construction (composer resolution is session-scoped), so no
-  // session-switch guard is needed here.
   // Restore the withdrawn message's images FIRST: adding draft attachments
   // never clobbers an in-progress draft, so this is NOT gated by the
   // empty-composer guard below. Best-effort — a restore failure leaves the text
@@ -199,11 +196,9 @@ export async function runRewindAndFill(
 }
 
 /**
- * The composer's text-holding element: the Lexical `contenteditable`
- * div `[data-composer-input]` (the facade `setDraft` is preferred in
- * `writeComposer`; this DOM path is the fallback). Scoped to the conversation
- * root DSH marks with `data-conversation-session`, so another mounted view's
- * composer can never be read or written.
+ * The composer's text-holding element, scoped to the conversation root DSH
+ * marks with `data-conversation-session`, so another mounted view's composer
+ * can never be read or written.
  * @param sessionId - the session whose composer to find.
  */
 export function composerSurface(sessionId: string): HTMLElement | null {

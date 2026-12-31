@@ -50,7 +50,7 @@ export interface PopoverOptions {
   /** Return the keyboard to this session's composer when the popover closes. */
   readonly focusComposer?: (sessionId: string) => void
   /** Pending variant: retract a pre-sent steering message (single-confirm flow). */
-  readonly retract?: boolean
+  readonly retract?: true
   /** Pending variant: executed after the retract confirm closes the popover. */
   readonly onRetract?: () => void
 }

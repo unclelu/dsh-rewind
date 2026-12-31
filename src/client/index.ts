@@ -3,8 +3,9 @@
  * command-face takeover service, the mode popover, the visibility layer and
  * the per-message rewind action.
  *
- * The action lives in the Chat row's official actions row (`mount.tsx`);
- * unclaimed steering uses `pending-mount.tsx`. The commands and the action
+ * Durable user rows use the official `conversation.chat.user-actions` slot
+ * (`action.tsx`); admitted steering uses `mount.tsx`; unclaimed steering uses
+ * `pending-mount.tsx`. The commands and the action
  * drive the v1 contract (preview → commit); `rewind-flow.ts` executes the
  * rewind and the composer refill.
  *
@@ -417,7 +418,6 @@ export function apply(ctx: ClientContext): void {
           await new Promise(resolve => { setTimeout(resolve, 250 * attempt) })
         }
       }
-      return undefined
     }
     const conflicts = new CommandConflicts(readHostCommands)
     let current: string | undefined
