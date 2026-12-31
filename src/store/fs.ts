@@ -153,31 +153,18 @@ export async function locationPin(filePath: string): Promise<string | null> {
 }
 
 /**
- * Whether a file's parent still matches the recorded location pin. A missing
- * parent chain is allowed only while the recorded pin stays strictly inside
- * the surviving ancestor it was pinned under.
+ * Whether a file's parent still matches the recorded location pin. The
+ * current pin is recomputed with locationPin (a missing chain is rebuilt
+ * from its nearest surviving ancestor) and must equal the recorded pin
+ * exactly, so a chain repointed at an ancestor no longer slips through.
  */
 export async function parentStillMatches(filePath: string, recorded: string | null | undefined): Promise<boolean> {
   if (recorded === undefined || recorded === null || recorded.length === 0) return false
-  const dir = parentDirOf(filePath)
-  try {
-    return (await realpathOf(dir)) === recorded
-  } catch (error) {
-    if (!isEnoent(error)) return false
-  }
-  const ancestor = await nearestExistingAncestor(dir)
-  if (ancestor === null) return false
-  let real: string
-  try {
-    real = await realpathOf(ancestor)
-  } catch {
-    return false
-  }
-  const realAbs = absoluteNormalized(real)
+  const current = await locationPin(filePath)
+  if (current === null) return false
+  const currentAbs = absoluteNormalized(current)
   const recordedAbs = absoluteNormalized(recorded)
-  if (realAbs === null || recordedAbs === null) return false
-  const inside = stripPrefixPaths(realAbs, recordedAbs)
-  return inside !== null && inside.length > 0
+  return currentAbs !== null && recordedAbs !== null && currentAbs === recordedAbs
 }
 
 /**

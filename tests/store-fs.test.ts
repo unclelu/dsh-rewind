@@ -102,6 +102,21 @@ describe('store fs primitives', () => {
     expect(await parentStillMatches(file, path.join(real, 'a'))).toBe(false)
   })
 
+  it('parentStillMatches rejects a missing parent chain repointed at an ancestor', async () => {
+    const dir = await tempDir()
+    const real = await realpathOf(dir)
+    const file = path.join(dir, 'x', '.ssh', 'authorized_keys')
+    await mkdir(path.join(dir, 'x', '.ssh'), { recursive: true })
+    const pin = await locationPin(file)
+    expect(pin).toBe(path.join(real, 'x', '.ssh'))
+    await rm(path.join(dir, 'x'), { recursive: true, force: true })
+    if (!await trySymlink(dir, path.join(dir, 'x'))) return
+    // The missing chain now resolves through the symlink to the ancestor
+    // itself; the reconstructed pin must not be treated as the recorded one.
+    expect(await locationPin(file)).toBe(path.join(real, '.ssh'))
+    expect(await parentStillMatches(file, pin)).toBe(false)
+  })
+
   it('copyWithHash hashes in one pass and aborts past the cap', async () => {
     const dir = await tempDir()
     const source = path.join(dir, 'src.txt')
