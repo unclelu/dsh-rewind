@@ -312,7 +312,30 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
-/** Build the candidate handler: the internal picker read over the full host surface. */
+/** Resolve one payload's session to its live agent, or the contract failure. */
+function agentOfPayload(
+  payload: Record<string, unknown>,
+  agentsOf: () => AgentLookup | undefined,
+  logError: (message: string) => void,
+  unavailableLogMessage: string,
+): Agent | Response {
+  const sessionId = payload['sessionId']
+  if (typeof sessionId !== 'string' || sessionId.length === 0) {
+    return contractFailure('bad-request', 'sessionId must be a non-empty string')
+  }
+  const agents = agentsOf()
+  if (agents === undefined) {
+    logError(unavailableLogMessage)
+    return contractFailure('internal', 'internal error')
+  }
+  const agent = agents.get(sessionId as SessionId)
+  if (agent === undefined) {
+    return contractFailure('session-not-found', `session ${sessionId} is not attached`)
+  }
+  return agent
+}
+
+/** Build the candidate handler. */
 function createCandidatesHandler(
   agentsOf: () => AgentLookup | undefined,
   logError: (message: string) => void,
@@ -321,19 +344,8 @@ function createCandidatesHandler(
     try {
       const parsed = await readContractPayload(request)
       if (!parsed.ok) return parsed.response
-      const sessionId = parsed.payload['sessionId']
-      if (typeof sessionId !== 'string' || sessionId.length === 0) {
-        return contractFailure('bad-request', 'sessionId must be a non-empty string')
-      }
-      const agents = agentsOf()
-      if (agents === undefined) {
-        logError('[dsh-rewind] candidates: the agent registry is unavailable')
-        return contractFailure('internal', 'internal error')
-      }
-      const agent = agents.get(sessionId as SessionId)
-      if (agent === undefined) {
-        return contractFailure('session-not-found', `session ${sessionId} is not attached`)
-      }
+      const agent = agentOfPayload(parsed.payload, agentsOf, logError, '[dsh-rewind] candidates: the agent registry is unavailable')
+      if (agent instanceof Response) return agent
       // Full surface (the store's 100-candidate window), not the loaded chat window.
       return contractSuccess({
         candidates: listRewindCandidates(await agent.session.readEvents(), agent.session.surface.nodes),
@@ -411,23 +423,8 @@ function createContractHandlers(deps: ContractRouteDeps): {
   readonly preview: RewindFetchHandler
   readonly commit: RewindFetchHandler
 } {
-  /** Resolve one payload's session to its live agent, or the contract failure. */
-  const agentOf = (payload: Record<string, unknown>): Agent | Response => {
-    const sessionId = payload['sessionId']
-    if (typeof sessionId !== 'string' || sessionId.length === 0) {
-      return contractFailure('bad-request', 'sessionId must be a non-empty string')
-    }
-    const agents = deps.agents()
-    if (agents === undefined) {
-      deps.logError('[dsh-rewind] internal failure: the agent registry is unavailable')
-      return contractFailure('internal', 'internal error')
-    }
-    const agent = agents.get(sessionId as SessionId)
-    if (agent === undefined) {
-      return contractFailure('session-not-found', `session ${sessionId} is not attached`)
-    }
-    return agent
-  }
+  const agentOf = (payload: Record<string, unknown>): Agent | Response =>
+    agentOfPayload(payload, deps.agents, deps.logError, '[dsh-rewind] internal failure: the agent registry is unavailable')
 
   const health: RewindFetchHandler = async () => contractSuccess({ contract: CONTRACT_VERSION })
 
@@ -622,13 +619,10 @@ interface CleanupGate {
 }
 
 /**
- * Lazy auto-cleanup gate. The first session activity of a mount (a user
- * message or a tool call) checks the live policy and, when enabled, runs the
- * sweep. After that the mount does not check again; a restart or remount
- * resets the gate. Runs in the background (voided by callers) and NEVER
- * rejects: an unavailable config fail-closes (deletes nothing) and logs, and a
- * prune failure logs — neither blocks the activity that triggered it. The
- * active `sessionId` is the one directory that must never be pruned.
+ * Lazy auto-cleanup gate: the first session activity of a mount (a user message
+ * or a tool call) runs the sweep at most once. After that the mount does not
+ * check again; a restart or remount resets the gate. Runs in the background
+ * (voided by callers).
  *
  * Each `apply` owns its gate, so a live disable → enable round trip gets a
  * fresh check instead of inheriting another mount's "already checked" latch.
@@ -684,8 +678,7 @@ async function readCleanupPolicy(
 }
 
 /**
- * Mount the checkpoint pipeline and the automatic cleanup trigger: dense
- * manifests at `agent/pre-step` and first-touch rows at `tools/execute`.
+ * Mount the checkpoint pipeline and the automatic cleanup trigger.
  *
  * The checkpoint pipeline mounts through a dynamic
  * `ctx.inject(['fs', 'workingDirectory'])`:
@@ -698,8 +691,6 @@ async function readCleanupPolicy(
  * First touches are staged in `tools/execute` (the around-dispatch stage), NOT
  * in `tools/pre-execute`: a pre-execute `{ kind: 'ask' }` short-circuit from
  * another plugin (e.g. dsh-edit-approval) skips later pre-execute listeners.
- * After the body, only the paths the tracked call reports through `fs/observed`
- * are committed; the rest are discarded.
  *
  * @param ctx - context carrying `tools` and an optional `fs`.
  * @param config - resolved plugin config: the store options (`snapshotDir`,
@@ -752,12 +743,8 @@ export function apply(ctx: Context, config?: Config): void {
     }
   }, { global: true })
 
-  // Pre-step is the message boundary: after `next()` so a rejected step or a
-  // later listener's rewrite is honored, before `step()` appends the user
-  // messages and before any model/tool work. `prepend` makes this the
-  // outermost listener, so the decision is final. The boundary only needs the
-  // store, so it is registered globally: a missing or remounted fs service
-  // cannot silently stop checkpoint creation.
+  // Registered globally: the boundary only needs the store, so a missing or
+  // remounted fs service cannot stop checkpoint creation.
   ctx.on('agent/pre-step', async ({ agent }, next) => {
     const decision = await next()
     if (decision.kind !== 'enter' || lifecycle.signal.aborted) return decision
@@ -815,17 +802,18 @@ export function apply(ctx: Context, config?: Config): void {
       }
     }
     // The public engine contract.
+    const logError = (message: string): void => { ctx.logger.error(message) }
     const contract = createContractHandlers({
       engine,
       agents: agentsOf,
       syncFiles: (agent, files) => syncCommittedFiles(ctx, fsService, agent, files),
-      logError: message => ctx.logger.error(message),
+      logError,
     })
     registerRoute(CONTRACT_HEALTH_PATH, ['GET'], contract.health)
     registerRoute(CONTRACT_PREVIEW_PATH, ['POST'], contract.preview)
     registerRoute(CONTRACT_COMMIT_PATH, ['POST'], contract.commit)
     // Internal picker read: the full host surface, not the contract.
-    registerRoute(REWIND_CANDIDATES_PATH, ['POST'], createCandidatesHandler(agentsOf, message => ctx.logger.error(message)))
+    registerRoute(REWIND_CANDIDATES_PATH, ['POST'], createCandidatesHandler(agentsOf, logError))
   })
 
   ctx.inject(['fs', 'workingDirectory'], (scope) => {
