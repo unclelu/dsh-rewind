@@ -8,9 +8,129 @@ and the release steps are documented in
 
 ## [Unreleased]
 
+> 适配 DSH `>=0.4.0-rc.1 <0.5.0-0`
+
+**Full Changelog**: https://github.com/SiriLee/dsh-rewind/compare/v0.30.3...vNEXT
+
+## [0.30.3] - 2026-12-31
+
+> 适配 DSH `>=0.4.0-rc.1 <0.5.0-0`
+
+### 问题修复
+
+- **回退后，模型上下文里不再多出一条空消息。** 早期 DSH 会拒绝空内容的 user 消息（#21），回退标记因此改用 `(empty message)` 占位文本；现在 DSH 改为在请求序列化前丢弃空内容消息，这个限制已不成立，标记改用空内容，不再作为一条占位 user 消息进入模型输入（#140）。旧日志中已记录的标记仍可识别。（#141）@SiriLee
+
+---
+
+> DSH `>=0.4.0-rc.1 <0.5.0-0` supported
+
+### Bug Fixes
+
+- **A rewind no longer adds an empty message to the model context.** Early DSH rejected user messages with empty content (#21), so the rewind marker carried an `(empty message)` placeholder text; DSH now drops empty-content messages before request serialization, so that limitation no longer holds and the marker carries empty content again, no longer reaching the model as a placeholder user message (#140). Markers already logged remain recognized. (#141) @SiriLee
+
+**Full Changelog**: https://github.com/SiriLee/dsh-rewind/compare/v0.30.2...v0.30.3
+
+## [0.30.2] - 2026-12-30
+
+> 适配 DSH `>=0.4.0-rc.1 <0.5.0-0`
+
+### 问题修复
+
+- **候选列表读取返回非 2xx 时不再遗留未消费的响应体。** `/rewind` 候选接口返回 404、401、500 等非 2xx 状态时，客户端现在会先取消响应体流再返回空结果，避免桌面端渲染进程因反复遗留未消费响应体而累积 `/dev/shm` 共享内存句柄、耗尽进程文件描述符上限。（#138）@xchrix
+
+### 其他变更
+
+- **兼容性目标对齐 DSH `0.4.1-alpha.1`。** 审计目标与 `@deepseek-ai/*` 开发依赖升到 0.4.1-alpha.1；`engines.dsh` 与 peers 范围保持 `>=0.4.0-rc.1 <0.5.0-0` 不变。 @SiriLee
+
+---
+
+> DSH `>=0.4.0-rc.1 <0.5.0-0` supported
+
+### Bug Fixes
+
+- **Cancel unread candidate response bodies on non-2xx responses.** When the `/rewind` candidates route returns a non-2xx status such as 404, 401, or 500, the client now cancels the response stream before returning no candidates, so unread bodies no longer accumulate `/dev/shm` shared-memory file descriptors in the desktop renderer toward its file-descriptor limit. (#138) @xchrix
+
+### Chores
+
+- **Align the compatibility target with DSH `0.4.1-alpha.1`.** The audit target and the `@deepseek-ai/*` devDependencies move to 0.4.1-alpha.1; the `engines.dsh` and peer ranges stay `>=0.4.0-rc.1 <0.5.0-0`. @SiriLee
+
+**Full Changelog**: https://github.com/SiriLee/dsh-rewind/compare/v0.30.1...v0.30.2
+
+## [0.30.1] - 2026-12-28
+
+> 适配 DSH `>=0.4.0-rc.1 <0.5.0-0`
+
+### 问题修复
+
+- **父目录被替换为指向祖先目录的链接时，回退不再写到工作区之外。** 被追踪文件的父目录不存在时，还原现在要求当前投影位置与捕获时记录的位置完全相等；父目录被换成指向工作区祖先的符号链接会以 `parent` 跳过并报告，修复了 GHSA-67px-g83w-4rv3 位置校验的遗漏。（GHSA-f5vp-j8xr-xx99）@SiriLee @zachariah-mithani
+
+---
+
+> DSH `>=0.4.0-rc.1 <0.5.0-0` supported
+
+### Bug Fixes
+
+- **A rewind no longer writes outside the workspace when a parent directory is replaced by a link to an ancestor.** For a missing parent chain, a restore now requires the current projected location to equal the recorded pin exactly; a parent folder swapped for a symlink to an ancestor of the workspace is skipped and reported as `parent`. This closes the gap left by the location check in GHSA-67px-g83w-4rv3. Tracked as GHSA-f5vp-j8xr-xx99. @SiriLee @zachariah-mithani
+
+**Full Changelog**: https://github.com/SiriLee/dsh-rewind/compare/v0.30.0...v0.30.1
+
+## [0.30.0] - 2026-12-27
+
+> 适配 DSH `>=0.4.0-rc.1 <0.5.0-0`
+
+本版汇总了自 `v0.29.0` 以来的主要变更。
+
+### 问题修复
+
+- **被拒绝或失败的文件写入不再进入检查点。** 文件首次触碰的改动前状态只在宿主确认实际变更后提交，沙箱或其他策略拒绝、未实际落盘的写入不会生成可还原记录。（GHSA-25cq-78h3-3hjh；#132）@SiriLee @BlueGene89
+- **side 会话支持回退，回退后正确回填输入框。** 此前 side 会话被排除在回退入口外；现在回退按钮与 `/rewind` 在 side 会话中照常可用，被撤回的文字与图片也会回到该会话的输入框（#130）。回退只影响该 side 会话自己的日志与模型上下文，父会话不变，文件还原仍作用于共享工作区。（#131）（#135）@SiriLee
+- **非法 `seq` 按目标不存在处理。** 负数等非法 `seq` 返回 `target-missing`，不再落入内部错误。 @SiriLee
+- **还原结果里的跳过与失败路径按路径排序。** 两项列表输出顺序稳定。 @SiriLee
+
+### 其他变更
+
+- **兼容性目标对齐 DSH `0.4.0-rc.1`。** `engines.dsh` 与 `@deepseek-ai/dsh-*` peers 改为 `>=0.4.0-rc.1 <0.5.0-0`，旧 0.4 alpha 宿主与 0.3.x 线宿主在加载阶段被拒绝。 @SiriLee
+- **插件详情改为纯文本指南。** 详情文档改写为面向用户的文字指南，SVG 配图不再随包分发；README 中的预览图保留。 @SiriLee
+- **检查点存储异常路径加固。** 只读文件产生的版本文件保持可写，自动清理可正常删除；需要丢弃不兼容存储时，删除失败会直接报错，不再继续。 @SiriLee
+
+---
+
+> DSH `>=0.4.0-rc.1 <0.5.0-0` supported
+
+This release summarizes the main changes since `v0.29.0`.
+
+### Bug Fixes
+
+- **Denied or failed file writes no longer enter checkpoints.** A first-touch pre-touch state is committed only after the host reports the actual mutation; writes denied by the sandbox or otherwise not completed leave no restorable record. (GHSA-25cq-78h3-3hjh; #132) @SiriLee @BlueGene89
+- **Side conversations now support rewind and refill the composer afterwards.** They were excluded from the rewind entries before; the rewind action and `/rewind` now work in a side conversation, and the withdrawn text and images return to its composer (#130). A rewind changes only that side conversation's own log and model context, leaving the parent untouched; file restore still operates on the shared workspace. (#131) (#135) @SiriLee
+- **An invalid `seq` is reported as a missing target.** A negative or otherwise invalid `seq` returns `target-missing` instead of an internal error. @SiriLee
+- **Skipped and failed restore paths are sorted by path.** Both lists now come out in a stable order. @SiriLee
+
+### Chores
+
+- **Align the compatibility target with DSH `0.4.0-rc.1`.** `engines.dsh` and the `@deepseek-ai/dsh-*` peers move to `>=0.4.0-rc.1 <0.5.0-0`, so older 0.4 alpha hosts and 0.3.x-line hosts are refused at load. @SiriLee
+- **The plugin detail is now a text-only guide.** The detail documents are rewritten as user-facing text guides and the SVG previews are no longer shipped in the package; the README previews stay. @SiriLee
+- **Hardened checkpoint store failure paths.** Version files copied from read-only sources stay writable, so automatic cleanup can delete them; when incompatible storage has to be discarded, a failed removal now surfaces an error instead of continuing. @SiriLee
+
+**Full Changelog**: https://github.com/SiriLee/dsh-rewind/compare/v0.29.0...v0.30.0
+
+## [0.30.0-alpha.4] - 2026-12-25
+
 > 适配 DSH `>=0.4.0-alpha.1 <0.5.0-0`（内测版）
 
-**Full Changelog**: https://github.com/SiriLee/dsh-rewind/compare/v0.30.0-alpha.3...vNEXT
+### 问题修复
+
+- **side 会话回退后正确回填输入框。** 此前 side 会话可以回退，但回填路径沿用了“只服务主视图会话”的旧判断，导致输入框里不会恢复被撤回的消息；现在 side 会话与其他会话一样回填文字和图片。（#135）@SiriLee
+
+---
+
+> DSH `>=0.4.0-alpha.1 <0.5.0-0` supported. Internal alpha.
+
+### Bug Fixes
+
+- **Side conversations now refill the composer after a rewind.** They could be rewound, but the refill path still used the old main-view-only gate, so the withdrawn message was not restored to the composer; the text and images now return to a side conversation's composer as they do for any other conversation. (#135) @SiriLee
+
+**Full Changelog**: https://github.com/SiriLee/dsh-rewind/compare/v0.30.0-alpha.3...v0.30.0-alpha.4
 
 ## [0.30.0-alpha.3] - 2026-12-24
 
