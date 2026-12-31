@@ -61,6 +61,15 @@ describe('fillComposer (0.1.2 contenteditable DOM write)', () => {
     expect(onInput).toHaveBeenCalledTimes(1)
   })
 
+  it('reports failure honestly when the fallback write does not stick (EC-L9)', () => {
+    const editable = addEditable('old')
+    mockExecCommand(false)
+    // Simulate an editor (Lexical) that rewrites the surface on input: the
+    // direct text write is immediately undone, which must read back false.
+    editable.addEventListener('input', () => { editable.textContent = '' })
+    expect(fillComposer('rewound text', 's1')).toBe(false)
+  })
+
   it('throws nothing and returns false when no composer exists', () => {
     expect(fillComposer('x', 's1')).toBe(false)
   })

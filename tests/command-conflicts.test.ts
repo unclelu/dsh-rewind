@@ -28,6 +28,7 @@ describe('CommandConflicts', () => {
     await conflicts.check('s1')
     await conflicts.check('s1')
     expect(conflicts.allows(REWIND)).toBe(false)
+    conflicts.dispose()
   })
 
   it('ignores a read superseded by a newer check', async () => {
@@ -41,5 +42,20 @@ describe('CommandConflicts', () => {
     resolveFirst([REWIND])
     await Promise.all([first, second])
     expect(conflicts.allows(REWIND)).toBe(true)
+  })
+
+  it('retries a failed read with backoff until it completes', async () => {
+    vi.useFakeTimers()
+    try {
+      const read = vi.fn().mockResolvedValueOnce(undefined).mockResolvedValueOnce([REWIND])
+      const conflicts = new CommandConflicts(read)
+      await conflicts.check('s1')
+      expect(conflicts.allows(REWIND)).toBe(true)
+      await vi.advanceTimersByTimeAsync(1000)
+      expect(conflicts.allows(REWIND)).toBe(false)
+      conflicts.dispose()
+    } finally {
+      vi.useRealTimers()
+    }
   })
 })

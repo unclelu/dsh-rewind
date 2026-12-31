@@ -165,6 +165,23 @@ describe('row takeover', () => {
     dispose()
   })
 
+  it('does not double-wrap on a second install over the same ledger (EC-L7)', () => {
+    const ledger = new FakeLedger([{ component: officialRow, options: { key: 'steering' } }])
+    const first = installRowAction({ slots: ledger, render: () => createElement('i', { 'data-extra': '' }) })
+    const wrapped = ledger.store[0]!.component
+    expect(wrapped).not.toBe(officialRow)
+    const second = installRowAction({ slots: ledger, render: () => createElement('i', { 'data-extra': '' }) })
+    // The second install recognized the first replacement as its own and
+    // took nothing: identity unchanged, one action element, no restore.
+    expect(ledger.store[0]!.component).toBe(wrapped)
+    const container = render(ledger.store[0]!.component)
+    expect(container.querySelectorAll('[data-extra]')).toHaveLength(1)
+    second()
+    expect(ledger.store[0]!.component).toBe(wrapped)
+    first()
+    expect(ledger.store[0]!.component).toBe(officialRow)
+  })
+
   it('leaves the user entry to the official action slot', () => {
     const ledger = new FakeLedger([
       { component: officialRow, options: { key: 'user' } },

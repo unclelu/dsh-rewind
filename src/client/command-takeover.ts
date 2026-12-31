@@ -125,8 +125,13 @@ export function createCommandFace(options: CommandFaceOptions): CommandFace {
           logRefusal('already-taken')
           return null
         }
+        // Claim the slot before any callback runs: withdraw/dismiss may
+        // reenter takeover, and a reentrant claim must see already-taken
+        // instead of racing this one into double permission (EC-L11).
+        taken = true
         const withdrawn = withdraw(true)
         if (withdrawn === undefined) {
+          taken = false
           logRefusal('withdraw-failed')
           return null
         }
@@ -138,7 +143,6 @@ export function createCommandFace(options: CommandFaceOptions): CommandFace {
             rewindLog.warn('command', `the ${command.contribution.name} command popup was not dismissed`, error)
           }
         }
-        taken = true
         let released = false
         return {
           dispose: () => {

@@ -6,6 +6,7 @@
  */
 
 import { REWIND_MARKER_KIND, type RewindMarkerData } from './hidden.ts'
+import { log } from './log.ts'
 
 /** The producer kind carried by this plugin's marker events. */
 const MARKER_SOURCE_KIND = 'dsh-rewind'
@@ -78,6 +79,19 @@ function markerEvent(value: unknown): MarkerEventLike | undefined {
   return value as MarkerEventLike
 }
 
+/**
+ * The shared members predicate: the marker event's durable member list,
+ * narrowed to non-empty safe integers. `match` and `start` both funnel
+ * through it (EC-L4), so they can never disagree about which events are
+ * markers or which seqs they withdraw.
+ */
+function markerMembers(event: MarkerEventLike): readonly number[] | undefined {
+  const sources = event.sourceEventSeqs
+  if (!Array.isArray(sources) || sources.length === 0) return undefined
+  if (!sources.every(seq => typeof seq === 'number' && Number.isSafeInteger(seq) && seq >= 0)) return undefined
+  return sources as readonly number[]
+}
+
 /** The stable Context key the assembler assigns to one match id. */
 function markerKey(id: string): string {
   return `${REWIND_MARKER_KIND.length}:${REWIND_MARKER_KIND}${id}`
@@ -98,9 +112,7 @@ export function rewindMarkerDefinition(): RewindMarkerDefinition {
     if (event.data.source?.kind !== MARKER_SOURCE_KIND) return null
     const id = event.data.id
     if (typeof id !== 'string' || id.length === 0) return null
-    const sources = event.sourceEventSeqs
-    if (!Array.isArray(sources) || sources.length === 0) return null
-    if (!sources.every(seq => typeof seq === 'number' && Number.isSafeInteger(seq) && seq >= 0)) return null
+    if (markerMembers(event) === undefined) return null
     return { id, role: 'start' }
   }
   return {
@@ -111,11 +123,16 @@ export function rewindMarkerDefinition(): RewindMarkerDefinition {
     match: { 'user/message': match },
     start(_context, match) {
       const event = markerEvent((match as { readonly event?: unknown } | null)?.event)
-      const sources = event?.sourceEventSeqs
-      if (event === undefined || !Array.isArray(sources) || sources.length === 0) {
-        throw new Error('rewind-marker start requires a marker event')
+      const seqs = event === undefined ? undefined : markerMembers(event)
+      if (event === undefined || seqs === undefined) {
+        // Fail-soft (EC-L4): a malformed marker withdraws nothing instead of
+        // throwing into the Chat build and poisoning the whole session. The
+        // sentinel carries no member seqs, so it contributes no cut; the
+        // published node (when the event still has an id) stays hidden.
+        log('warn', 'visibility', 'rewind-marker start received a malformed marker event; treating it as withdrawing nothing')
+        return { target: -1, marker: typeof event?.seq === 'number' ? event.seq : -1, seqs: [] }
       }
-      return { target: sources[0] as number, marker: event.seq }
+      return { target: seqs[0]!, marker: event.seq, seqs: [...seqs] }
     },
     buildViewNode(context) {
       const value = context as MarkerContextLike

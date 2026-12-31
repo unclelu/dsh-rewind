@@ -15,7 +15,7 @@ import { rewindLog } from './log.ts'
 const TIMEOUT_MS = 8000
 
 /** Why the file effect cannot run for a target. */
-export type AvailabilityReason = 'no-checkpoint' | 'store-unsupported'
+export type AvailabilityReason = 'no-checkpoint' | 'store-unsupported' | 'store-unavailable'
 
 /** Contract vocabulary for a path the file effect leaves alone. */
 export type ContractSkipReason = 'oversized' | 'parent-changed' | 'unsafe' | 'missing'
@@ -33,6 +33,13 @@ export interface PreviewFileChange {
   readonly action: 'restore' | 'delete'
 }
 
+/** One failed file path in a preview, with a stable code and sanitized message. */
+export interface PreviewFailed {
+  readonly path: string
+  readonly code: string
+  readonly message: string
+}
+
 /** One path the file effect leaves alone. */
 export interface PreviewSkipped {
   readonly path: string
@@ -41,7 +48,12 @@ export interface PreviewSkipped {
 
 /** File effect description: the diff, or why it cannot run. */
 export type FilesPreview =
-  | { readonly available: true; readonly changes: readonly PreviewFileChange[]; readonly skipped: readonly PreviewSkipped[] }
+  | {
+    readonly available: true
+    readonly changes: readonly PreviewFileChange[]
+    readonly skipped: readonly PreviewSkipped[]
+    readonly failed: readonly PreviewFailed[]
+  }
   | { readonly available: false; readonly reason: AvailabilityReason }
 
 /** Result of `preview`. */
@@ -66,6 +78,7 @@ export type FilesCommit =
 export interface CommitValue {
   readonly conversation?: { readonly rewound: true }
   readonly files?: FilesCommit
+  readonly outcome?: 'committed' | 'partial' | 'not-committed'
 }
 
 /** One decoded contract failure; `code` is kept raw for forward compatibility. */
@@ -115,7 +128,7 @@ function isAbort(error: unknown): boolean {
 }
 
 function isAvailability(value: unknown): value is AvailabilityReason {
-  return value === 'no-checkpoint' || value === 'store-unsupported'
+  return value === 'no-checkpoint' || value === 'store-unsupported' || value === 'store-unavailable'
 }
 
 function isSkipReason(value: unknown): value is ContractSkipReason {
@@ -142,6 +155,8 @@ function isFilesPreview(value: unknown): value is FilesPreview {
   return value['available'] === true
     && Array.isArray(value['changes']) && value['changes'].every(isChange)
     && Array.isArray(value['skipped']) && value['skipped'].every(isSkipped)
+    && Array.isArray(value['failed'])
+    && value['failed'].every(failed => isRecord(failed) && typeof failed['path'] === 'string' && typeof failed['message'] === 'string')
 }
 
 function isFilesCommit(value: unknown): value is FilesCommit {
@@ -164,12 +179,15 @@ function isPreviewValue(value: unknown): value is PreviewValue {
 
 function isCommitValue(value: unknown): value is CommitValue {
   if (!isRecord(value)) return false
+  const outcome = value['outcome']
+  if (outcome !== undefined && outcome !== 'committed' && outcome !== 'partial' && outcome !== 'not-committed') return false
   const conversation = value['conversation']
   if (conversation !== undefined) {
     if (!isRecord(conversation) || conversation['rewound'] !== true) return false
   }
   const files = value['files']
-  return files === undefined ? conversation !== undefined : isFilesCommit(files)
+  if (files === undefined) return conversation !== undefined || outcome === 'not-committed'
+  return isFilesCommit(files)
 }
 
 /** Build one JSON request for a contract payload. */
@@ -241,6 +259,48 @@ export async function candidatesOverApi(sessionId: string): Promise<readonly Rew
   } catch (error) {
     if (!isAbort(error)) rewindLog.warn('preview', 'candidates request threw', error)
     return undefined
+  }
+}
+
+/**
+ * Generation-guarded cache of picker candidates (EC-L13b).
+ *
+ * Concurrent fetches for one Session race: only the latest generation may
+ * write the cache; a superseded response is discarded instead of overwriting
+ * fresher data with an older snapshot. A failed read surfaces as an empty
+ * list and evicts the entry — never as the stale cache, whose previews could
+ * name the wrong target. (The command-conflicts snapshot keeps its previous
+ * value on failure by design; the picker must not.)
+ */
+export class HostCandidateCache {
+  private readonly cache = new Map<string, readonly RewindCandidate[]>()
+  private readonly generation = new Map<string, number>()
+
+  /** @param read - one Session's candidate read; undefined when unavailable. */
+  constructor(private readonly read: (sessionId: string) => Promise<readonly RewindCandidate[] | undefined>) {}
+
+  /** Latest cached candidates for the Session, when a fetch has landed. */
+  get(sessionId: string): readonly RewindCandidate[] | undefined {
+    return this.cache.get(sessionId)
+  }
+
+  /**
+   * Fetch fresh candidates for the Session.
+   * A superseded fetch resolves to the then-current cache (or empty);
+   * a failed fetch resolves empty and evicts the cached entry.
+   * @param sessionId - Session whose candidates apply.
+   */
+  async fetch(sessionId: string): Promise<readonly RewindCandidate[]> {
+    const generation = (this.generation.get(sessionId) ?? 0) + 1
+    this.generation.set(sessionId, generation)
+    const next = await this.read(sessionId)
+    if (this.generation.get(sessionId) !== generation) return this.cache.get(sessionId) ?? []
+    if (next === undefined) {
+      this.cache.delete(sessionId)
+      return []
+    }
+    this.cache.set(sessionId, next)
+    return next
   }
 }
 

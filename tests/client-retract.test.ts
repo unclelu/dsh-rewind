@@ -119,9 +119,29 @@ describe('retractPending (unread steering withdraw)', () => {
     updateQueue.mockRejectedValueOnce(new Error('scope unmounted'))
     const warn = vi.spyOn(console, 'warn').mockReturnValue(undefined)
     const setComposerText = vi.fn(() => true)
-    await expect(retractPending(session, 'a', 'text a', setComposerText)).resolves.toBeUndefined()
+    await expect(retractPending(session, 'a', 'text a', setComposerText)).resolves.toBe(false)
     expect(warn).toHaveBeenCalledTimes(1)
     expect(setComposerText).not.toHaveBeenCalled()
+  })
+
+  it('resolves false when the removal loses the race (EC-L10)', async () => {
+    const { session, updateQueue } = fakeSession(steering(['a', 'b']))
+    updateQueue.mockResolvedValueOnce({ ok: false, error: { code: 'session/queue-item-not-found' } })
+    const setComposerText = vi.fn(() => true)
+    await expect(retractPending(session, 'a', 'text a', setComposerText)).resolves.toBe(false)
+    expect(setComposerText).not.toHaveBeenCalled()
+  })
+
+  it('resolves false when the refill write fails (EC-L10)', async () => {
+    const { session } = fakeSession(steering(['a']))
+    const setComposerText = vi.fn(() => false)
+    await expect(retractPending(session, 'a', 'text a', setComposerText)).resolves.toBe(false)
+  })
+
+  it('resolves true once the target is withdrawn and put back (EC-L10)', async () => {
+    const { session } = fakeSession(steering(['a']))
+    const setComposerText = vi.fn(() => true)
+    await expect(retractPending(session, 'a', 'text a', setComposerText)).resolves.toBe(true)
   })
 
   it('keeps the empty-composer guard for text while restoring images', async () => {
@@ -154,7 +174,9 @@ describe('retractPending (unread steering withdraw)', () => {
     const restoreImages = vi.fn(async () => { throw new Error('image store down') })
     const warn = vi.spyOn(console, 'warn').mockReturnValue(undefined)
     const setComposerText = vi.fn(() => true)
-    await expect(retractPending(session, 'a', 'text a', setComposerText, restoreImages)).resolves.toBeUndefined()
+    // The text refill still lands, but the overall retract is incomplete
+    // (images missing), so the caller is told via a false resolution (EC-L10).
+    await expect(retractPending(session, 'a', 'text a', setComposerText, restoreImages)).resolves.toBe(false)
     expect(setComposerText).toHaveBeenCalledWith('s1', 'text a')
     expect(warn).toHaveBeenCalledTimes(1)
   })

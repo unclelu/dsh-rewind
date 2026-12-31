@@ -26,7 +26,7 @@ function previewValue(overrides: Partial<PreviewValue> = {}): PreviewValue {
   return {
     headSeq: 11,
     withdraw: { text: TEXT, attachments: [] },
-    files: { available: true, changes: [], skipped: [] },
+    files: { available: true, changes: [], skipped: [], failed: [] },
     ...overrides,
   }
 }
@@ -85,6 +85,7 @@ async function run(overrides: {
   setComposerText?: (sessionId: string, text: string) => boolean
   restoreImages?: (sessionId: string, images: readonly { attachmentId: string }[]) => Promise<void>
   failureText?: (code: string) => string
+  availabilityText?: (reason: string) => string
 } = {}): Promise<void> {
   await runRewindAndFill(
     fakeSession(),
@@ -93,6 +94,7 @@ async function run(overrides: {
     overrides.setComposerText ?? vi.fn(() => true),
     overrides.restoreImages,
     overrides.failureText ?? (code => `E:${code}`),
+    overrides.availabilityText,
   )
 }
 
@@ -201,18 +203,65 @@ describe('runRewindAndFill', () => {
         ok: true,
         value: {
           conversation: { rewound: true },
+          outcome: 'partial',
           files: { applied: false, reason: 'no-checkpoint' },
         },
       }),
     })
     const setText = vi.fn(() => true)
-    await run({ mode: 'both', setComposerText: setText })
+    await run({ mode: 'both', setComposerText: setText, availabilityText: reason => `A:${reason}` })
     expect(setText).toHaveBeenCalledWith('s1', TEXT)
+    expect(hintText()).toBe('A:no-checkpoint')
   })
 
   it('turns a transport timeout into a generic hint instead of an unhandled rejection', async () => {
     composer()
     vi.stubGlobal('fetch', vi.fn(async () => { throw new DOMException('timed out', 'TimeoutError') }))
+    const setText = vi.fn(() => true)
+    await run({ setComposerText: setText })
+    expect(setText).not.toHaveBeenCalled()
+    expect(hintText()).toBe('E:internal')
+  })
+
+  it('retries the identical commit once after a transport timeout and refills', async () => {
+    composer()
+    let attempts = 0
+    const calls = stubContract({
+      commit: () => {
+        attempts += 1
+        if (attempts === 1) throw new DOMException('timed out', 'TimeoutError')
+        return jsonResponse({ ok: true, value: { conversation: { rewound: true }, outcome: 'committed' } })
+      },
+    })
+    const setText = vi.fn(() => true)
+    await run({ setComposerText: setText })
+    expect(attempts).toBe(2)
+    expect(calls.filter(call => call.url.endsWith('/commit'))).toHaveLength(2)
+    expect(setText).toHaveBeenCalledWith('s1', TEXT)
+    expect(hintText()).toBeNull()
+  })
+
+  it('hints the outcome may have landed when the commit retry also times out', async () => {
+    composer()
+    let attempts = 0
+    stubContract({
+      commit: () => {
+        attempts += 1
+        throw new DOMException('timed out', 'TimeoutError')
+      },
+    })
+    const setText = vi.fn(() => true)
+    await run({ setComposerText: setText })
+    expect(attempts).toBe(2)
+    expect(setText).not.toHaveBeenCalled()
+    expect(hintText()).toBe('E:timeout')
+  })
+
+  it('does not refill when the commit settles not-committed', async () => {
+    composer()
+    stubContract({
+      commit: () => jsonResponse({ ok: true, value: { outcome: 'not-committed' } }),
+    })
     const setText = vi.fn(() => true)
     await run({ setComposerText: setText })
     expect(setText).not.toHaveBeenCalled()

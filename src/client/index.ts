@@ -29,20 +29,20 @@ import type {} from '@deepseek-ai/dsh-client-ui-session/client'
 import { isMobileDevice } from '@deepseek-ai/dsh-client-ui-primitives'
 import {
   rewindOptionsFromCandidates,
-  type RewindCandidate,
 } from './candidates.ts'
 import { closePopover, openPopover } from './popover.ts'
 import { installChatViewVisibility } from './visibility.ts'
 import { installRowAction, type SlotLedger } from './mount.tsx'
 import { rewindActionRenderer, rewindSlotEntry } from './action.tsx'
 import { createPendingBridge } from './pending-mount.tsx'
-import { composerSurface, isRewindInertSession, runRewindAndFill, writeComposer } from './rewind-flow.ts'
+import { composerSurface, isRewindInertSession, runRewindAndFill, showHint, writeComposer } from './rewind-flow.ts'
 import type { MessageImageRef } from './hidden.ts'
 import { createCommandFace } from './command-takeover.ts'
 import { CommandConflicts } from './command-conflicts.ts'
 import { REWIND, REWIND_COMMANDS, type RewindCommand } from './command-names.ts'
-import { candidatesOverApi, previewOverApi, type RewindTarget } from './host-api.ts'
-import { contractErrorKey } from './errors.ts'
+import { candidatesOverApi, HostCandidateCache, previewOverApi, type RewindTarget } from './host-api.ts'
+import { createSettingsProbe } from './settings-probe.ts'
+import { availabilityKey, contractErrorKey } from './errors.ts'
 import { createButtonFace } from './button-face.ts'
 import { createTakeoverStore, type UiOwner } from './claim.ts'
 import type { RewindFace } from './face.ts'
@@ -183,22 +183,21 @@ export function apply(ctx: ClientContext): void {
     interface SettingsRead extends SettingsPolicy {
       readonly uiOwner?: 'auto' | 'self'
     }
-    const settingsScope = (() => {
-      try {
-        return ctx.configForms.get<SettingsRead>(SETTINGS_ENTRY_ID)
-      } catch {
-        return undefined
-      }
-    })()
+    // The settings form may register after mount: probe with retry instead
+    // of freezing this mount on a failed first read (EC-L12).
+    const settingsProbe = createSettingsProbe(
+      () => ctx.configForms.get<SettingsRead>(SETTINGS_ENTRY_ID),
+      (scope, notify) => scope.subscribe(notify),
+    )
     const checkpointingEnabled = (): boolean =>
-      settingsScope?.getSnapshot().value?.fileCheckpointingEnabled !== false
+      settingsProbe.scope()?.getSnapshot().value?.fileCheckpointingEnabled !== false
     /** The live owner policy both takeover faces read (never cached). */
     const readOwner = (): UiOwner =>
-      settingsScope?.getSnapshot().value?.uiOwner === 'self' ? 'self' : 'auto'
+      settingsProbe.scope()?.getSnapshot().value?.uiOwner === 'self' ? 'self' : 'auto'
     // Third-party action-interface takeover.
     const takeover = createTakeoverStore({
       readOwner,
-      subscribeOwner: listener => settingsScope?.subscribe(listener) ?? (() => {}),
+      subscribeOwner: listener => settingsProbe.subscribe(listener),
       ...(typeof document === 'undefined' ? {} : { document }),
     })
     const stopTakeoverWatch = takeover.subscribe(() => {
@@ -285,7 +284,14 @@ export function apply(ctx: ClientContext): void {
           rewindLog.warn('refill', `skipping image with unsupported type ${ref.mediaType}`)
           continue
         }
-        if (typeof ref.bytes !== 'number' || typeof ref.width !== 'number' || typeof ref.height !== 'number') {
+        // NaN/Infinity/fractions pass a bare typeof check but are not durable
+        // dimensions; only safe non-negative integers proceed (EC-L9).
+        const { bytes: refBytes, width: refWidth, height: refHeight } = ref
+        if (
+          typeof refBytes !== 'number' || !Number.isSafeInteger(refBytes) || refBytes < 0 ||
+          typeof refWidth !== 'number' || !Number.isSafeInteger(refWidth) || refWidth < 0 ||
+          typeof refHeight !== 'number' || !Number.isSafeInteger(refHeight) || refHeight < 0
+        ) {
           rewindLog.warn('refill', `skipping image ${ref.attachmentId}: incomplete durable reference`)
           continue
         }
@@ -293,9 +299,9 @@ export function apply(ctx: ClientContext): void {
           const result = await session.readAttachment({
             attachmentId: ref.attachmentId as DurableImageRef['attachmentId'],
             mediaType: ref.mediaType as DurableImageRef['mediaType'],
-            bytes: ref.bytes,
-            width: ref.width,
-            height: ref.height,
+            bytes: refBytes,
+            width: refWidth,
+            height: refHeight,
             ...(ref.name === undefined ? {} : { name: ref.name }),
           })
           if (!result.ok) throw result.error
@@ -310,7 +316,9 @@ export function apply(ctx: ClientContext): void {
       }
       if (files.length === 0) return
       try {
-        const drafts = conversation.createDrafts(sessionId as SessionId, files, session.getSnapshot().subagent === null)
+        // `== null` covers an explicit null and a snapshot that omits the
+        // cell; both mean the main scope, matching the inert-session reading.
+        const drafts = conversation.createDrafts(sessionId as SessionId, files, session.getSnapshot().subagent == null)
         const admitted = conversation.input.for(scope).addAttachments(drafts.map(draft => draft.id))
         if (!admitted) {
           // A busy admission locks the composer; release what it refused, as the
@@ -420,11 +428,18 @@ export function apply(ctx: ClientContext): void {
       }
     }
     const conflicts = new CommandConflicts(readHostCommands)
+    ctx.effect(() => () => conflicts.dispose(), 'dsh-rewind command conflicts')
     let current: string | undefined
     const syncSession = (): void => {
       const { ids, byId } = ctx.sessions.list.getSnapshot()
       const sessionId = ids.find(id => (byId[id]?.retainedBy.mainView ?? 0) > 0)
-      if (sessionId === undefined || sessionId === current) return
+      // No retained main view: drop the stale session so a later mount of
+      // the same session re-checks instead of comparing equal to a ghost.
+      if (sessionId === undefined) {
+        current = undefined
+        return
+      }
+      if (sessionId === current) return
       current = sessionId
       void conflicts.check(sessionId)
     }
@@ -437,15 +452,8 @@ export function apply(ctx: ClientContext): void {
       })
     }
 
-    /** Internal host candidate read for the picker. */
-    const hostCandidates = new Map<string, readonly RewindCandidate[]>()
-    const fetchHostCandidates = async (face: SessionFace): Promise<readonly RewindCandidate[]> => {
-      const cached = hostCandidates.get(face.sessionId)
-      const next = await candidatesOverApi(face.sessionId)
-      if (next === undefined) return cached ?? []
-      hostCandidates.set(face.sessionId, next)
-      return next
-    }
+    /** Internal host candidate read for the picker (generation-guarded, EC-L13b). */
+    const hostCandidateCache = new HostCandidateCache(candidatesOverApi)
 
     /** The composer card the mode popover anchors to. */
     const composerAnchor = (sessionId: string): HTMLElement => {
@@ -459,12 +467,18 @@ export function apply(ctx: ClientContext): void {
       kind: 'popupSelect',
       options: async session => {
         const face = sessionOf(session.sessionId)
-        return face === undefined ? [] : rewindOptionsFromCandidates(await fetchHostCandidates(face), t)
+        if (face === undefined) return []
+        const candidates = await hostCandidateCache.fetch(face.sessionId)
+        if (hostCandidateCache.get(face.sessionId) === undefined) {
+          showHint(face.sessionId, t('popover.candidates.failed'))
+          return []
+        }
+        return rewindOptionsFromCandidates(candidates, t)
       },
       onSelect: (option, session) => {
         const face = sessionOf(session.sessionId)
         if (face === undefined) return
-        const candidate = hostCandidates.get(face.sessionId)?.find(candidate => candidate.seq === Number(option.id))
+        const candidate = hostCandidateCache.get(face.sessionId)?.find(candidate => candidate.seq === Number(option.id))
         if (candidate === undefined) return
         openPopover({
           session: face,
@@ -475,7 +489,7 @@ export function apply(ctx: ClientContext): void {
           checkpointingEnabled: checkpointingEnabled(),
           previewCall: previewOverApi,
           focusComposer,
-          onRewind: mode => { void runRewindAndFill(face, candidate.seq, mode, setComposerText, restoreImages, code => t(contractErrorKey(code))) },
+          onRewind: mode => { void runRewindAndFill(face, candidate.seq, mode, setComposerText, restoreImages, code => t(contractErrorKey(code)), reason => t(availabilityKey(reason))) },
         })
       },
     }
@@ -528,7 +542,7 @@ export function apply(ctx: ClientContext): void {
         checkpointingEnabled: checkpointingEnabled(),
         previewCall: previewOverApi,
         focusComposer,
-        onRewind: mode => { void runRewindAndFill(face, target, mode, setComposerText, restoreImages, code => t(contractErrorKey(code))) },
+        onRewind: mode => { void runRewindAndFill(face, target, mode, setComposerText, restoreImages, code => t(contractErrorKey(code)), reason => t(availabilityKey(reason))) },
       })
       return true
     }

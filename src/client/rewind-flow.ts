@@ -76,7 +76,11 @@ function fillComposerEditable(text: string, sessionId: string): boolean {
   if (ok) return true
   editable.textContent = text
   editable.dispatchEvent(new Event('input', { bubbles: true }))
-  return true
+  // Honest readback (EC-L9): the DOM fallback bypasses the editor input
+  // pipeline, so success is claimed only when the written text is actually
+  // present — an editor that immediately rewrites the surface (Lexical)
+  // must surface as a failure here, not a fake ok.
+  return editable.textContent === text
 }
 
 /**
@@ -136,6 +140,7 @@ function imageRefsOfWithdraw(attachments: readonly unknown[]): readonly MessageI
  * @param setComposerText - writes one session's composer draft.
  * @param restoreImages - restores the target's images into the composer draft.
  * @param failureText - localizes one stable contract failure code.
+ * @param availabilityText - localizes one file-effect availability reason.
  */
 export async function runRewindAndFill(
   session: SessionFace,
@@ -144,6 +149,7 @@ export async function runRewindAndFill(
   setComposerText: (sessionId: string, text: string) => boolean,
   restoreImages?: (sessionId: string, images: readonly MessageImageRef[]) => Promise<void>,
   failureText?: (code: string) => string,
+  availabilityText?: (reason: string) => string,
 ): Promise<void> {
   const textOfFailure = (code: string): string => failureText?.(code) ?? code
   const preview = await previewOverApi(session.sessionId, target)
@@ -158,19 +164,33 @@ export async function runRewindAndFill(
     return
   }
   const withdraw = preview.value.withdraw
-  const result = await commitOverApi(session.sessionId, target, preview.value.headSeq, mode)
+  let result = await commitOverApi(session.sessionId, target, preview.value.headSeq, mode)
   if (result === null) {
-    rewindLog.warn('refill', `commit request timed out for ${target}`)
-    showHint(session.sessionId, textOfFailure('internal'))
-    return
+    // Transport timeout: the commit may already have landed server-side.
+    // Retry the identical request once — the server reconciles a landed
+    // marker to its prior outcome instead of appending a second one.
+    rewindLog.warn('refill', `commit request timed out for ${target}; retrying the identical commit to reconcile`)
+    result = await commitOverApi(session.sessionId, target, preview.value.headSeq, mode)
+    if (result === null) {
+      rewindLog.warn('refill', `commit retry timed out for ${target}; outcome unknown`)
+      showHint(session.sessionId, textOfFailure('timeout'))
+      return
+    }
   }
   if (result.kind === 'error') {
     rewindLog.warn('refill', `commit rejected ${target}: ${result.code}`, result.message)
     showHint(session.sessionId, textOfFailure(result.code))
     return
   }
-  if (result.value.files?.applied === false) {
-    rewindLog.warn('refill', `file effect unavailable for ${target}: ${result.value.files.reason}`)
+  if (result.value.outcome === 'not-committed') {
+    rewindLog.warn('refill', `commit settled not-committed for ${target}; no refill`)
+    showHint(session.sessionId, textOfFailure('internal'))
+    return
+  }
+  const committedFiles = result.value.files
+  if (committedFiles?.applied === false) {
+    rewindLog.warn('refill', `file effect unavailable for ${target}: ${committedFiles.reason}`)
+    showHint(session.sessionId, availabilityText?.(committedFiles.reason) ?? textOfFailure('internal'))
   }
   // Restore the withdrawn message's images FIRST: adding draft attachments
   // never clobbers an in-progress draft, so this is NOT gated by the
@@ -210,7 +230,7 @@ export function composerSurface(sessionId: string): HTMLElement | null {
 }
 
 /** Transient status toast above the composer (rewind-failure notification). */
-function showHint(sessionId: string, text: string): void {
+export function showHint(sessionId: string, text: string): void {
   const surface = composerSurface(sessionId)
   const hint = document.createElement('div')
   hint.className = CLASS.guardHint

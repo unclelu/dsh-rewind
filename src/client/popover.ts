@@ -215,6 +215,9 @@ function renderImpactStep(root: HTMLElement, opts: DurablePopoverOptions, back: 
 
   void (async () => {
     const outcome = cached ?? await opts.previewCall(session.sessionId, target)
+    // The popover may have closed while the probe was in flight; a detached
+    // root takes no further writes (EC-L6).
+    if (!root.isConnected) return
     if (outcome === null) {
       impact.textContent = t('popover.impact.failed', { message: t('popover.check.timeout') })
       return
@@ -307,7 +310,11 @@ function mountShell(root: HTMLElement, anchor: HTMLElement, onKeyDown: (event: K
     }
     const top = side === 'below' ? trigger.bottom + gap : trigger.top - gap - height
     const maxLeft = Math.max(margin, window.innerWidth - margin - width)
-    root.style.top = `${Math.round(top)}px`
+    // The vertical edge gets the same in-window clamp as the horizontal
+    // one (EC-L5): a trigger beside a viewport edge must not push the
+    // panel half off-screen.
+    const maxTop = Math.max(margin, window.innerHeight - margin - height)
+    root.style.top = `${Math.round(Math.min(Math.max(top, margin), maxTop))}px`
     root.style.left = `${Math.round(Math.min(Math.max(trigger.left, margin), maxLeft))}px`
   }
 
@@ -521,6 +528,9 @@ export function openPopover(opts: PopoverOptions): void {
   // paintModes, so the DOM never changes and the row never stays on "checking…".
   void (async () => {
     const outcome = await durableOpts.previewCall(session.sessionId, target)
+    // The popover may have closed while the probe was in flight; a closed
+    // shell takes no further writes (EC-L6).
+    if (popoverEl !== root) return
     impactOutcome = outcome
     if (outcome?.kind === 'success') {
       // The public button face may not know the target text; preview does.
@@ -543,6 +553,7 @@ export function openPopover(opts: PopoverOptions): void {
   })().catch((error: unknown) => {
     // An unexpected fault must settle the step AND leave a console trace.
     rewindLog.error('preview', 'mode probe failed', error)
+    if (popoverEl !== root) return
     bothEntry = { hint: t('error.internal'), enabled: false }
     paintModes()
   })

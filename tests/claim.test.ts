@@ -112,4 +112,13 @@ describe('createTakeoverStore', () => {
     takeover.dispose()
     expect(takeover.getSnapshot()).toMatchObject({ buttonTaken: false, buttonYield: false })
   })
+
+  it('notifies subscribers of the final state on dispose (EC-L11)', () => {
+    const { takeover } = store()
+    takeover.setButtonTaken(true)
+    const seen: boolean[] = []
+    takeover.subscribe(() => { seen.push(takeover.getSnapshot().buttonYield) })
+    takeover.dispose()
+    expect(seen).toEqual([false])
+  })
 })

@@ -33,6 +33,9 @@ import { composerText } from './rewind-flow.ts'
  * @param text - the target's complete text (null when it has no text block).
  * @param setComposerText - writes one session's composer draft.
  * @param restoreImages - restores the target's images into the composer draft.
+ * @returns whether the target was withdrawn and its content put back into
+ * the composer; false on a lost race or a failed refill, so the caller can
+ * tell the user instead of failing silently (EC-L10).
  */
 export async function retractPending(
   session: SessionFace,
@@ -40,7 +43,7 @@ export async function retractPending(
   text: string | null,
   setComposerText: (sessionId: string, text: string) => boolean,
   restoreImages?: (sessionId: string, images: readonly MessageImageRef[]) => Promise<void>,
-): Promise<void> {
+): Promise<boolean> {
   const steering = steeringItemsOf(inboxOf(session)?.['next-step'])
   const images = steering.find(item => item.id === itemId)?.images ?? []
   let removedTarget = false
@@ -49,7 +52,7 @@ export async function retractPending(
     try {
       // Carrier failures resolve as `{ok:false}`; only an assembly fault on an
       // unmounted scope rejects. That must not become an unhandled rejection on
-      // the `void retractPending(...)` call site.
+      // the retract call site.
       const result = await session.updateQueue(id as Parameters<SessionFace['updateQueue']>[0], { kind: 'remove' })
       accepted = result.ok
       // A lost race is expected, not an anomaly: the message is durable now.
@@ -63,16 +66,19 @@ export async function retractPending(
     if (id === itemId) removedTarget = true
   }
   // Refill only on a confirmed removal (see the failure note above).
-  if (!removedTarget) return
+  if (!removedTarget) return false
+  let restored = true
   if (images.length > 0 && restoreImages !== undefined) {
     try {
       await restoreImages(session.sessionId, images)
     } catch (error) {
+      restored = false
       rewindLog.warn('retract', `image restore for ${itemId} threw`, error)
     }
   }
   // Empty-composer guard: never clobber a draft the user is already editing.
   if (text !== null && text !== '' && composerText(session.sessionId).trim() === '') {
-    setComposerText(session.sessionId, text)
+    if (!setComposerText(session.sessionId, text)) restored = false
   }
+  return restored
 }

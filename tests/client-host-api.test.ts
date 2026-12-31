@@ -3,7 +3,7 @@
  * success envelope mapping, and the stable failure codes the callers branch on.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { candidatesOverApi, commitOverApi, previewOverApi } from '../src/client/host-api.ts'
+import { candidatesOverApi, commitOverApi, HostCandidateCache, previewOverApi } from '../src/client/host-api.ts'
 
 function jsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
@@ -28,11 +28,13 @@ const previewValue = {
     available: true,
     changes: [{ path: '/a.txt', action: 'restore' }],
     skipped: [],
+    failed: [],
   },
 }
 
 const commitValue = {
   conversation: { rewound: true },
+  outcome: 'committed',
   files: { applied: true, restored: ['/a.txt'], deleted: [], skipped: [], failed: [] },
 }
 
@@ -128,6 +130,35 @@ describe('candidatesOverApi (internal picker read)', () => {
     await expect(candidatesOverApi('s1')).resolves.toBeUndefined()
     stubFetch(async () => jsonResponse({ ok: true, value: { candidates: [{ seq: 'x' }] } }))
     await expect(candidatesOverApi('s1')).resolves.toEqual([])
+  })
+
+  describe('HostCandidateCache (EC-L13b generation guard)', () => {
+    const first = [{ seq: 3, time: 1, preview: 'first' }]
+    const second = [{ seq: 8, time: 2, preview: 'second' }]
+
+    it('discards a superseded fetch instead of overwriting fresher data', async () => {
+      let releaseSlow: (value: typeof first) => void = () => undefined
+      const slow = new Promise<typeof first>((resolve) => { releaseSlow = resolve })
+      let calls = 0
+      const cache = new HostCandidateCache(async () => {
+        calls += 1
+        return calls === 1 ? slow : second
+      })
+      const slowFetch = cache.fetch('s1')
+      await expect(cache.fetch('s1')).resolves.toEqual(second)
+      releaseSlow(first)
+      await expect(slowFetch).resolves.toEqual(second)
+      expect(cache.get('s1')).toEqual(second)
+    })
+
+    it('surfaces a failed read as empty and evicts the stale entry', async () => {
+      let fail = false
+      const cache = new HostCandidateCache(async () => (fail ? undefined : first))
+      await expect(cache.fetch('s1')).resolves.toEqual(first)
+      fail = true
+      await expect(cache.fetch('s1')).resolves.toEqual([])
+      expect(cache.get('s1')).toBeUndefined()
+    })
   })
 
   function trackedStreamResponse(

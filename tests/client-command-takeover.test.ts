@@ -64,6 +64,26 @@ describe('command-face takeover', () => {
     expect(await face.service.commands.takeover()).toBeNull()
   })
 
+  it('refuses a reentrant takeover from inside dismiss (EC-L11)', async () => {
+    const registered = new Map<string, CommandContribution>()
+    let face!: CommandFace
+    let reentrant: Promise<CommandTakeoverPermission | null> | undefined
+    face = createCommandFace({
+      contributions: [contribution('rewind'), contribution('undo')],
+      register: entry => {
+        registered.set(entry.name, entry)
+        return () => { registered.delete(entry.name) }
+      },
+      dismiss: () => { reentrant ??= face.service.commands.takeover() },
+      readOwner: () => 'auto',
+    })
+    const permission = await granted(face)
+    expect(await reentrant!).toBeNull()
+    expect([...registered.keys()]).toEqual([])
+    permission.dispose()
+    expect([...registered.keys()].sort()).toEqual(['rewind', 'undo'])
+  })
+
   it('returns null under uiOwner self and leaves the commands in place', async () => {
     const { face, names } = makeFace({ owner: 'self' })
     expect(await face.service.commands.takeover()).toBeNull()

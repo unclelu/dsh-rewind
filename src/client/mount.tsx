@@ -104,6 +104,11 @@ function targetOf(props: Record<string, unknown>): Omit<RowAction, 'text'> | und
 }
 
 /**
+/** Replacement renderers this module installed, across mounts. A later
+ * install must not wrap its own replacement again (EC-L7 double-wrap). */
+const ownReplacements = new WeakSet<object>()
+
+/**
  * Wrap one official renderer so the actions row it constructs gains the action.
  * The renderer is invoked directly instead of being rendered as an element:
  * only the element it returns exposes the actions constructor to rewrite. Safe
@@ -114,7 +119,7 @@ function targetOf(props: Record<string, unknown>): Omit<RowAction, 'text'> | und
  * @returns the renderer that replaces the official one in the ledger.
  */
 function rowWithAction(official: Renderer, render: RowActionRenderer, onFault: (error: unknown) => void): Renderer {
-  return function RowWithAction(props: Record<string, unknown>): ReactNode {
+  const replacement: Renderer = function RowWithAction(props: Record<string, unknown>): ReactNode {
     // Keep a host-supplied chain; a shadow's forwarded props may omit it.
     const row = official(typeof props['renderSlotChain'] === 'function'
       ? props
@@ -142,6 +147,8 @@ function rowWithAction(official: Renderer, render: RowActionRenderer, onFault: (
     }
     return cloneElement(row as ReactElement<{ actions?: unknown }>, { actions: withAction })
   }
+  ownReplacements.add(replacement)
+  return replacement
 }
 
 /**
@@ -176,6 +183,10 @@ export function installRowAction({ slots, render }: RowActionMount): () => void 
 
   const takeOver = (entry: LedgerEntry): boolean => {
     if (taken.has(entry)) return false
+    // A previous mount's replacement is not an official renderer; wrapping
+    // it again would stack the action element twice (EC-L7).
+    const current = entry.component
+    if ((typeof current === 'function' || (current !== null && typeof current === 'object')) && ownReplacements.has(current)) return false
     const official = rendererOf(entry.component)
     if (official === undefined) return false
     const replacement = rowWithAction(official, render, reportFault)

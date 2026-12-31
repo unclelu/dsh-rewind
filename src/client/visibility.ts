@@ -5,8 +5,11 @@
  * store (so the composer can read its text/images) but leaves `order`,
  * `locations`, Turn navigation, and grouping whenever its `visibility` is
  * `'hidden'`. This module wraps the registered `chat` view builder and marks
- * the nodes inside an executed rewind's `[target, marker]` span hidden before
- * the builder sees them.
+ * the nodes whose anchor seq is a member of an executed rewind's withdrawn
+ * set hidden before the builder sees them. Membership — the member list the
+ * marker carries durably — is the one definition (T7/EC-M6); the
+ * `[target, marker]` interval is only its endpoints' summary and is never
+ * used to decide visibility.
  *
  * The seam is private: `uiConversation.views` is a first-party registry and
  * `definition.create()` is not an extension point. Its shape is checked and it
@@ -18,6 +21,7 @@
 import {
   RETIRED_REWIND_COMMAND,
   hasRewindMarker,
+  isWithdrawnSeq,
   rewindCutsOf,
   type ChatConversationViewNode,
   type RewindCut,
@@ -319,7 +323,7 @@ export class RewindVisibilityBuilder implements BuilderLike {
   private refreshCuts(): void {
     this.cuts = rewindCutsOf(this.markers.values())
     this.cutSignature = JSON.stringify(
-      this.cuts.map(cut => `${cut.target}:${cut.marker}`).sort(),
+      this.cuts.map(cut => `${cut.target}:${cut.marker}:${cut.seqs.join(',')}`).sort(),
     )
   }
 
@@ -356,7 +360,7 @@ export class RewindVisibilityBuilder implements BuilderLike {
       }
       return base
     }
-    const contained = cuts.some(cut => cut.target <= base.anchorSeq && base.anchorSeq <= cut.marker)
+    const contained = isWithdrawnSeq(base.anchorSeq, cuts)
     return contained ? hidden(base) : base
   }
 

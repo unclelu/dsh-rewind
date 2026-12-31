@@ -23,7 +23,7 @@ import type { RewindKey } from './locales.ts'
 import { rewindLog } from './log.ts'
 import { inboxOf, matchPendingRows, steeringItemsOf, type PendingRow, type PendingSteeringItem } from './pending.ts'
 import { openPopover } from './popover.ts'
-import { isRewindInertSession } from './rewind-flow.ts'
+import { isRewindInertSession, showHint } from './rewind-flow.ts'
 import { retractPending } from './retract.ts'
 
 /** The pending steering bubble row (Host-authoritative pre-admission projection). */
@@ -178,7 +178,15 @@ function RetractButton({ target, sessionId, deps }: {
       placement: 'below',
       t: deps.t,
       retract: true,
-      onRetract: () => { void retractPending(session, target.itemId, target.text, deps.setComposerText, deps.restoreImages) },
+      onRetract: () => {
+        void retractPending(session, target.itemId, target.text, deps.setComposerText, deps.restoreImages)
+          .then(restored => {
+            // A lost race or a failed refill must be visible, not silent
+            // (EC-L10): the withdrawn text is otherwise gone with no trace
+            // above the composer.
+            if (!restored) showHint(session.sessionId, deps.t('retract.failed'))
+          })
+      },
     })
   }
   return (

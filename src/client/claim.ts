@@ -140,6 +140,15 @@ export function createTakeoverStore(options: TakeoverOptions): TakeoverControlle
       disposed = true
       buttonTaken = false
       snapshot = { ...snapshot, buttonTaken: false, buttonYield: snapshot.claimed }
+      // Notify before clearing: subscribers must observe the final state
+      // (dispose/publish order contract, EC-L11).
+      for (const listener of [...listeners]) {
+        try {
+          listener()
+        } catch (error) {
+          rewindLog.warn('claim', 'takeover listener threw', error)
+        }
+      }
       listeners.clear()
       observer?.disconnect()
       try {

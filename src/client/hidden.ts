@@ -81,6 +81,15 @@ export interface RewindMarkerData {
   readonly target: number
   /** The marker event's seq, the last withdrawn anchor seq. */
   readonly marker: number
+  /**
+   * The exact member seqs this marker withdraws (the ordered surface suffix
+   * at commit time, carried durably as the marker event's
+   * `sourceEventSeqs`). This member set — not the `[target, marker]`
+   * interval — is the single definition of the withdrawn set (T7/EC-M6):
+   * seqs between the endpoints that are not surface members (compaction
+   * bookkeeping, other non-surface events) are NOT withdrawn.
+   */
+  readonly seqs: readonly number[]
 }
 
 /** True for a Chat node carrying the marker's cut coordinates. */
@@ -89,12 +98,24 @@ export function hasRewindMarker(node: ChatConversationViewNode): boolean {
   return typeof data?.rewind === 'object' && data.rewind !== null
 }
 
-/** One executed rewind's cut: the target seq through the marker's seq, inclusive. */
+/** One executed rewind's cut: the exact member seqs it withdraws. */
 export interface RewindCut {
   /** First withdrawn anchor seq. */
   readonly target: number
   /** Marker log seq, the last withdrawn anchor seq. */
   readonly marker: number
+  /** Withdrawn member seqs (the surface suffix at commit time). */
+  readonly seqs: readonly number[]
+}
+
+/**
+ * True when `anchorSeq` is a member of any executed cut's withdrawn set.
+ * The one pure membership predicate every visibility derivation funnels
+ * through, so the client can never drift from the host-side member set
+ * (see `planRewind`'s surface slice in `src/rewind.ts`).
+ */
+export function isWithdrawnSeq(anchorSeq: number, cuts: readonly RewindCut[]): boolean {
+  return cuts.some(cut => cut.seqs.includes(anchorSeq))
 }
 
 /**
@@ -112,7 +133,10 @@ export function rewindCutsOf(nodes: Iterable<ChatConversationViewNode>): RewindC
     if (typeof data?.target !== 'number' || !Number.isSafeInteger(data.target) || data.target < 0) continue
     if (typeof data.marker !== 'number' || !Number.isSafeInteger(data.marker)) continue
     if (data.target > data.marker) continue
-    cuts.push({ target: data.target, marker: data.marker })
+    const seqs = data.seqs
+    if (!Array.isArray(seqs) || seqs.length === 0) continue
+    if (!seqs.every(seq => typeof seq === 'number' && Number.isSafeInteger(seq) && seq >= 0)) continue
+    cuts.push({ target: data.target, marker: data.marker, seqs: [...seqs] })
   }
   return cuts
 }

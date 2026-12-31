@@ -51,7 +51,7 @@ function open(
 
 /** A successful preview value with one file diff and no skipped paths. */
 function previewValue(changes: readonly { path: string; action: 'restore' | 'delete' }[] = []) {
-  return { headSeq: 11, withdraw: { text: 'hello', attachments: [] }, files: { available: true as const, changes, skipped: [] } }
+  return { headSeq: 11, withdraw: { text: 'hello', attachments: [] }, files: { available: true as const, changes, skipped: [], failed: [] } }
 }
 
 /** Flush the microtask chain of the background impact probe. */
@@ -85,7 +85,7 @@ describe('openPopover (a failed impact probe settles the modes step)', () => {
   it('keeps the both entry, disabled, with the host reason as its hint', async () => {
     open(async () => ({ kind: 'error', code: 'target-missing', message: 'owned by subagent routing' }))
     await settle()
-    expect(bothEntry()).toMatchObject({ disabled: true, hint: 'error.internal' })
+    expect(bothEntry()).toMatchObject({ disabled: true, hint: 'error.target-missing' })
     // The modes step is text-only: no impact note box is swapped in.
     expect(document.querySelector(`.${CLASS.popoverImpact}`)).toBeNull()
   })
@@ -126,6 +126,57 @@ describe('openPopover (a failed impact probe settles the modes step)', () => {
     expect(document.querySelector(`.${CLASS.popoverOptionStatus}`)).toBe(before)
     expect(document.querySelectorAll<HTMLButtonElement>(`.${CLASS.popoverOption}`)[1]).toBe(beforeButton)
     expect(bothEntry()).toMatchObject({ disabled: true, hint: 'popover.noChanges' })
+  })
+})
+
+describe('openPopover (placement and post-await writes)', () => {
+  it('clamps the panel top when the trigger sits near the bottom edge (EC-L5)', async () => {
+    const anchor = document.createElement('button')
+    document.body.appendChild(anchor)
+    // A 30px trigger at y=530: below-placement fits (530+30+4+200 <= 768)
+    // yet the raw top (564) still overflows the margin by 8px, so only
+    // the vertical clamp keeps the panel fully in-window.
+    anchor.getBoundingClientRect = () => ({ left: 10, top: 530, right: 110, bottom: 560, width: 100, height: 30, x: 10, y: 530, toJSON: () => ({}) }) as DOMRect
+    const heightDescriptor = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'offsetHeight')
+    Object.defineProperty(HTMLElement.prototype, 'offsetHeight', { configurable: true, get: () => 200 })
+    try {
+      openPopover({
+        session: fakeSession(),
+        target: 5,
+        preview: 'hello',
+        anchor,
+        placement: 'below',
+        t,
+        checkpointingEnabled: true,
+        onRewind: () => {},
+      })
+      const root = document.querySelector<HTMLElement>(`.${CLASS.popover}`)
+      expect(root).not.toBeNull()
+      await vi.waitFor(() => { expect(root!.style.top).toBe(`${window.innerHeight - 12 - 200}px`) })
+    } finally {
+      if (heightDescriptor !== undefined) Object.defineProperty(HTMLElement.prototype, 'offsetHeight', heightDescriptor)
+      else delete (HTMLElement.prototype as { offsetHeight?: unknown }).offsetHeight
+    }
+  })
+
+  it('rechecks mounted state after every awaited preview before DOM writes (EC-L6)', async () => {
+    const { readFileSync } = await import('node:fs')
+    const { join } = await import('node:path')
+    // jsdom rewrites import.meta.url away from file:, so resolve from cwd.
+    const source = readFileSync(join(process.cwd(), 'src/client/popover.ts'), 'utf8')
+    const impactStart = source.indexOf('function renderImpactStep')
+    const impactAwait = source.indexOf('await opts.previewCall', impactStart)
+    const impactGuard = source.indexOf('if (!root.isConnected) return', impactAwait)
+    const impactWrite = source.indexOf('impact.textContent', impactAwait)
+    expect(impactAwait).toBeGreaterThan(-1)
+    expect(impactGuard).toBeGreaterThan(impactAwait)
+    expect(impactGuard).toBeLessThan(impactWrite)
+    const modesAwait = source.indexOf('await durableOpts.previewCall')
+    const modesGuard = source.indexOf('if (popoverEl !== root) return', modesAwait)
+    const modesPaint = source.indexOf('paintModes()', modesAwait)
+    expect(modesAwait).toBeGreaterThan(-1)
+    expect(modesGuard).toBeGreaterThan(modesAwait)
+    expect(modesGuard).toBeLessThan(modesPaint)
   })
 })
 
