@@ -28,7 +28,7 @@ mechanism visible.
 Three calls, one attribute:
 
 1. `GET /api/dsh-rewind/v1/health` — render nothing (or an install hint) unless
-   it answers `contract: 1`.
+   it answers `contract: 2`.
 2. `POST /api/dsh-rewind/v1/preview` — describes what would happen.
 3. `POST /api/dsh-rewind/v1/commit` — performs it, bound to `preview`'s
    `headSeq`.
@@ -80,7 +80,7 @@ you are acting on, or the durable `messageId` from the official user-action slot
 
 1. `preview` and render `withdraw.text` plus `files.changes`.
 2. When `files.available === false`, disable the file option and show copy for
-   `files.reason` (`no-checkpoint`, `store-unsupported`).
+   `files.reason` (`no-checkpoint`, `store-unsupported`, `store-unavailable`).
 3. On confirm, `commit` with `conversation` or `both`.
 4. On success, write `withdraw.text` into the composer if it is empty. Skip the
    write when the user already has a draft; append `withdraw.attachments` the

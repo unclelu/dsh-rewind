@@ -1,5 +1,11 @@
 # Checkpoint store: Rust rewrite (v0.29.0)
 
+> **Archived (2027-01-01 audit, T8.3).** This report describes the Rust
+> checkpoint store of the v0.29 line (store format v3). The store was
+> replaced by a pure-TypeScript engine (format v4) and the Rust code no
+> longer exists in this checkout, so the benchmark cannot be re-run.
+> Kept for history only — do not act on these numbers.
+
 Measurements comparing the Rust checkpoint store introduced in v0.29.0 with
 the TypeScript store it replaced. Numbers are from a single local run and are
 intended to show the direction and rough size of the change, not to serve as

@@ -32,7 +32,9 @@ npm run verify:host    # end-to-end host verification (full check suite)
 
 ## Before you open a PR
 
-- **Every change must pass** `npm run check`.
+- **Verify proportionately.** Run the checks relevant to the change; reserve
+  `npm run check` for code changes and merges that warrant the full gate.
+  Docs-only changes do not require the full gate.
 - Commit messages use conventional commits with **English** subjects
   (`feat` / `fix` / `docs` / `test` / `refactor` / `chore` / …). Code comments
   are written in English.
@@ -71,6 +73,10 @@ npm run verify:host    # end-to-end host verification (full check suite)
 
 ## Releasing
 
-Releases are CI-driven via GitHub Actions Trusted Publishing (OIDC, no stored
-token): push a `v<version>` tag and CI publishes with Sigstore provenance. Full
-details: `docs/release/release.md`.
+Publishing is manual: [`publish.yml`](.github/workflows/publish.yml) is the
+single source of truth and runs only via `workflow_dispatch` — this fork
+never publishes on a tag push. Dispatch it from the `v<version>` tag ref to
+also create the GitHub Release from the changelog block. Note: the npm
+Trusted Publisher configuration still names the upstream repository, so a
+fork publish first needs the npm-side configuration pointed at this repo.
+Full details: `docs/release/release.md`.

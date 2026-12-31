@@ -78,6 +78,29 @@ touches old snapshot members (see [Old data](#old-data)). Discard is
 fail-closed: a failed removal propagates and aborts the load, and the next
 load retries the same branch.
 
+## Store root marker
+
+```jsonc
+{ "store": 4 }
+```
+
+One `store-owned.json` at the store root marks the directory as this
+plugin's own. It is written atomically (temp + rename) at the first
+successful session load and at first session creation (backfill for stores
+that predate the marker is the same write). The stale-session sweep
+(`pruneStale`) treats it as a deletion gate:
+
+- **Present and supported** (`store` parses and is not newer than this
+  build): only session directories carrying a supported `meta.json` are
+  eligible for deletion.
+- **Absent** (legacy store predating the marker): the per-directory
+  `meta.json` predicate above still applies, so foreign content in the root
+  is never deleted.
+- **Unreadable or newer format**: the sweep deletes nothing that round.
+
+Eligible directories are additionally pinned under the realpath of the
+store root before removal, so a sweep can never delete outside the root.
+
 ## Manifest file
 
 One `manifest.json` per session holds every retained checkpoint in order:

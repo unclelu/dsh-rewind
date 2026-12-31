@@ -55,12 +55,16 @@ src/client/locales.ts   per-language copy registry (LocaleNamespaceMap)
 src/client/styles.ts    injected styles (dsh design tokens)
 src/client/build-info.ts  client build identity (__DSH_REWIND_VERSION__ / __DSH_REWIND_BUILD__)
 src/client/log.ts       client logger (namespaced, dsh-rewind.debug-gated)
+src/client/settings-probe.ts  retrying settings-scope probe (mount-time failures never freeze)
 scripts/build.mjs       esbuild host/client + declarations
-scripts/verify-ci-platforms.mjs  verify the CI platform matrix matches platforms.json
+scripts/smoke.mjs        dynamic-import smoke for the built host bundle (check chain, after build)
+scripts/platforms.mjs  shared repo-root helper for the build scripts (ROOT)
 scripts/verify-host.mjs end-to-end host verification (checkpoint pipeline + restore)
+scripts/verify-preview-assets.mjs  validate the self-contained docs/preview*.svg illustrations
+scripts/changelog-extract.mjs  extract one CHANGELOG block for the GitHub Release body
 scripts/session-decode.mjs / session-encode.mjs  `.jsonl.zstd` codec (test fixtures)
 tests/                  vitest suites (rewind / checkpoint / client / lifecycle / compatibility)
-docs/                   maintainer docs: compat/, release/ subdirectories
+docs/                   maintainer docs: compat/, contracts/, audit/, release/ subdirectories
 assets/screenshots/     UI screenshots
 cordis.patch.yml        bundle patch (mounts the dual-face plugin row)
 package.json            dsh.bundle + dsh.client manifests, optional peerDependencies
@@ -88,18 +92,20 @@ Two dependency rules keep the design testable:
   → adapter (client picker, or the v1 route):
     validate input, resolve the target
   → engine.commit: reserve the session → compare headSeq (head-changed = no
-    write, no cancel) → conversation: cancel + await quiescence → plan the
-    surface after quiescence → drop pending steering → append the rewind
-    marker = a user/message with surfaceOp
+    write, no cancel; a landed replay reconciles instead) → conversation:
+    cancel + await quiescence → plan the surface after quiescence → drop
+    pending steering → in `both` mode apply the files effect first (below),
+    then append the rewind marker = a user/message with surfaceOp
     { op: 'replace', startSeq, endSeq } over the target and every surface
-    node after it (+ sourceEventSeqs = shadowed seqs)  [a single event]
+    node after it (+ sourceEventSeqs = shadowed seqs)  [a single event; the
+    append is the conversation effect's commit point]
   → files: target seq → user/message.data.id → store.restoreAfter(messageId)
-    + syncRestoreObservations
+    + syncRestoreObservations (never flips a landed outcome)
   → result: stable code + raw outcome; the adapter localizes it
   → client: preview → confirm → commit, refills from preview.withdraw
   → visibility: the marker Definition publishes a hidden chat node carrying
-    the durable cut; the builder wrapper hides [target, marker] on every load,
-    independent of the trigger
+    the durable cut (its member seqs); the builder wrapper hides exactly
+    those member seqs on every load, independent of the trigger
 ```
 
 Key invariants:

@@ -32,12 +32,14 @@
   `docs/harness-reference.md`.
 
 ## Working in this repo
-- `npm run check` is the merge gate; setup and the full command list are in
-  `CONTRIBUTING.md`.
+- `npm run check` is the full validation gate; reserve it for code changes
+  and merges that warrant full validation. Docs-only changes do not require
+  it — run only the relevant checks (e.g. link/index consistency). Setup and
+  the full command list are in `CONTRIBUTING.md`.
 - Code comments are English; commits use conventional commits with English
   subjects (`feat`/`fix`/`docs`/`test`/`chore`/...).
-- One logical change per commit: finish it and run `npm run check` before
-  starting the next change. **Never run `git commit` or `git push` without the
+- One logical change per commit: finish it and verify it proportionately
+  before starting the next change. **Never run `git commit` or `git push` without the
   user's explicit permission** — leave changes in the working tree until told
   otherwise.
 - DSH compatibility is iteration-driven: `main` adapts only to the latest DSH

@@ -10,12 +10,15 @@ npm login
 npm publish --access public
 ```
 
-The local publish requires the native prebuilds under `native/prebuilds/`.
+The package is pure JS/TS (`lib/` built by esbuild via `prepack`); there are
+no native prebuilds to stage.
 
 - If prompted for `EOTP`: complete the browser auth link the CLI prints, or
   retry with a 6-digit code — `npm publish --otp=<code>`.
-- The first version carries no provenance (local path) — acceptable; every CI
-  release after that publishes with Sigstore/SLSA provenance automatically.
+- A local publish carries no provenance (local path) — acceptable for the
+  first version. Provenance is only available through the GitHub Actions
+  workflow (see below); this fork publishes manually, never automatically
+  on a tag push.
 
 ## Configure Trusted Publisher (npmjs.com, one-time)
 
@@ -31,13 +34,27 @@ Open `https://www.npmjs.com/package/dsh-rewind-plugin` → package **settings** 
 | Environment | empty |
 | Allowed actions | `npm publish` |
 
-## Subsequent releases (CI, automatic)
+## Subsequent releases (manual dispatch)
 
-The release workflow is **version-driven**: it derives the npm dist-tag from the
-version in `package.json`, independent of branch. A stable version publishes to
-`latest`; a pre-release publishes to the dist-tag named by its pre-release
-identifier (e.g. `0.9.0-alpha.1` → `alpha`, `0.9.0-rc.1` → `rc`). The dist-tag is
-never passed by hand.
+[`publish.yml`](../../.github/workflows/publish.yml) is the single source of
+truth for publishing. It declares **no tag trigger**: releases run by manually
+dispatching the workflow (`workflow_dispatch`). This fork never publishes on
+a tag push — and note the npm Trusted Publisher configuration still points
+at the upstream repository (`SiriLee/dsh-rewind`), so before dispatching a
+real publish from this fork, the npm-side trusted publisher must be
+repointed at this repository first (see the workflow header comment).
+
+Dispatch from the `v<version>` tag ref so the tag-gated steps run: the workflow
+verifies the tag matches `package.json`, runs `npm run check`, extracts the
+changelog block, publishes via OIDC with provenance, and creates the GitHub
+Release. Dispatching from a branch publishes the package only (no GitHub
+Release, no changelog extraction).
+
+The dist-tag derivation is **version-driven**: the workflow derives the npm
+dist-tag from the version in `package.json`, independent of branch. A stable
+version publishes to `latest`; a pre-release publishes to the dist-tag named
+by its pre-release identifier (e.g. `0.9.0-alpha.1` → `alpha`,
+`0.9.0-rc.1` → `rc`). The dist-tag is never passed by hand.
 
 The line being released determines the branch and the bump:
 
@@ -47,23 +64,23 @@ The line being released determines the branch and the bump:
 | Pre-release (next line) | `main` | `npm version prerelease --preid=alpha` | `alpha` |
 | Stable (next line) | `main` | `npm version <next>` | `latest` |
 
-Each release is `git push <branch>` followed by `git push <branch> --tags`.
+A release is: push the branch, tag the release commit, then manually
+dispatch `publish.yml` from that tag ref.
 
 - The release commit is **`chore: release vX.Y.Z`**; the **lightweight `vX.Y.Z`
-  tag** sits on it. Do **not** create tag/release first with `gh release create
-  <tag>` (it tags the remote `main` head and breaks the tag/version match).
+  tag** sits on it. Do **not** create the tag or GitHub Release first with
+  `gh release create <tag>` (it tags the remote `main` head and breaks the
+  tag/version match; the workflow creates the release itself).
 - The release commit carries **both the version bump and the finished release
   notes** (rename `## [Unreleased]` to the version block;
   [`notes-template.md`](notes-template.md) has the format).
-- The workflow verifies the tag matches `package.json`, builds and tests the
-  native targets in [platforms.json](../../platforms.json), verifies the
-  complete set, runs typecheck + tests + the JS build, publishes with
-  `--provenance` (Sigstore) to the version-derived dist-tag, and creates a
-  GitHub Release. It is **idempotent** — an already published version is skipped.
-- CI (`.github/workflows/ci.yml`) runs the full `npm run check` gate on Ubuntu
-  across the CI Node matrix, and builds and tests the native addon on the other
-  supported platforms; the tarball layout is guarded by
-  `tests/package-layout.test.ts`.
+- On dispatch from the tag, the workflow verifies the tag matches
+  `package.json`, runs `npm run check`, extracts the changelog block,
+  publishes with `--provenance` (Sigstore) to the version-derived dist-tag,
+  and creates a GitHub Release. It is **idempotent** — an already published
+  version is skipped.
+- CI (`.github/workflows/ci.yml`) runs the full `npm run check` gate; the
+  tarball layout is guarded by `tests/package-layout.test.ts`.
 - The GitHub Release body is **that block**, extracted by
   `node scripts/changelog-extract.mjs <tag>` and attached with `--notes-file`
   (`--latest` / `--prerelease` per version). The extraction runs **before** the npm

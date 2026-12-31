@@ -10,6 +10,10 @@
  *
  * Options:
  *   --baseline <path>  Baseline checkout to compare against (required)
+ *
+ * Archived (2027-01-01 audit, T8.3): this harness targets the Rust store,
+ * which was removed when the store became pure TypeScript (format v4).
+ * Kept for history only; do not run it against the current tree.
  *   --trials <count>   Measured runs per scenario after warmup (default: 5)
  *   --work-dir <path>  Temporary workspace root (default: .tmp/bench)
  *

@@ -27,11 +27,14 @@ configuration card:
 ## When automatic cleanup runs
 
 Automatic cleanup runs only when enabled. Each plugin mount (normally one host
-process) performs at most one check: the first session activity (a user message
-or a tool call) sweeps the session directories that have been idle past the
-cutoff. There is no sweep cadence and no persisted timer: a host restart or a
-plugin remount checks again. If automatic cleanup is off at that first check, the
-mount does not check again; turn it on and reload or remount the plugin to sweep.
+process) performs at most one check per resolved policy value: the first
+session activity (a user message or a tool call) sweeps the session
+directories that have been idle past the cutoff. The policy is read before
+the mount's one-shot claim is taken, so a disabled, unreadable or invalid
+policy never consumes the claim — enabling or fixing it later in the same
+mount still sweeps, and changing `autoCleanupMaxAgeDays` re-arms the check.
+There is no sweep cadence and no persisted timer: a host restart or a
+plugin remount checks again.
 The check runs in the background and never blocks the message or tool call that
 triggered it.
 

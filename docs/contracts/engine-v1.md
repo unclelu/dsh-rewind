@@ -1,4 +1,10 @@
-# Engine contract v1
+# Engine contract v2
+
+> v2 supersedes v1. The wire path stays `/api/dsh-rewind/v1/`; what changed is
+> the contract version reported by `health`, one new availability reason
+> (`store-unavailable`), a stable `code` on every `failed[]` entry, and
+> `failed[]` in preview results. `message` text is sanitized diagnostics,
+> never raw system error text.
 
 dsh-rewind publishes one deliberately narrow contract for driving a rewound
 conversation and its file effect, and for taking over the action and command
@@ -73,7 +79,8 @@ POST /api/dsh-rewind/v1/preview
       { "path": "src/a.ts", "action": "restore" },
       { "path": "tmp/new.ts", "action": "delete" }
     ],
-    "skipped": [{ "path": "assets/big.bin", "reason": "oversized" }]
+    "skipped": [{ "path": "assets/big.bin", "reason": "oversized" }],
+    "failed": []
   }
 }
 ```
@@ -85,6 +92,7 @@ POST /api/dsh-rewind/v1/preview
 | `files.available` | Whether the file effect can run for this target. When `false`, only `reason` is present. |
 | `files.changes` | Disk changes the commit would apply, sorted by path (UTF-8 byte order). `restore` writes the checkpoint content back; `delete` removes a file created after the target. |
 | `files.skipped` | Paths the file effect leaves alone, with a reason. A hint, not a failure. |
+| `files.failed` | Paths preview expects the commit to fail on, with a stable failure `code`. Same vocabulary as commit `failed[]`. |
 
 **Availability reasons** (`files.available: false`):
 
@@ -92,6 +100,7 @@ POST /api/dsh-rewind/v1/preview
 | --- | --- |
 | `no-checkpoint` | The target has no recorded checkpoint. The current `fileCheckpointingEnabled` value is irrelevant: a missing checkpoint is a per-target fact, and the setting only governs future captures. |
 | `store-unsupported` | The checkpoint store uses a newer format than this plugin understands. |
+| `store-unavailable` | The store root itself is refused (its root marker is unreadable or names a newer format), so the whole store is neither read nor written. A `files`-only request applies nothing; a requested conversation effect still happens. An unexpected file-store fault while previewing degrades to this reason for the `files` segment only; the conversation segment is unaffected. |
 
 An existing checkpoint stays usable even when checkpointing is off; the native
 client keeps its "snapshots off, the restore may be incomplete" note from its
@@ -108,7 +117,10 @@ own configuration read.
 
 `preview` is read-only and repeatable; it produces no rewind or restore effect.
 It binds the session head but not the workspace: external disk changes between
-preview and commit are reconciled per path at commit time.
+preview and commit are reconciled per path at commit time. The store is loaded
+through a zero-write variant for preview: a damaged store (corrupt manifest or
+meta) is read as empty behind warnings instead of being repaired or discarded,
+so preview never writes to the store either.
 
 Callers that cannot handle attachments should warn that images will not be
 brought back, or disable the edit/rerun action; refilling `text` alone still
@@ -125,6 +137,7 @@ Exactly one of `seq` and `messageId`.
 
 ```json
 {
+  "outcome": "committed",
   "conversation": { "rewound": true },
   "files": {
     "applied": true,
@@ -146,12 +159,24 @@ Exactly one of `seq` and `messageId`.
 - The response contains **only the requested effects**. A `conversation`-only
   response has no `files` key; a `files`-only response has no `conversation` key.
 - `headSeq` must equal the session's current last-event seq. A mismatch is
-  `head-changed`, with **no write and no turn cancellation**.
+  `head-changed`, with **no write and no turn cancellation** — except a
+  replay of an already-landed commit, which reconciles to its outcome (§7.4).
 - The submission order is fixed: validate the request; resolve the session and
   target; reserve the per-session commit; compare the head; cancel a running turn
   only when the mode includes `conversation`; after quiescence, plan the surface;
   then write. A head mismatch therefore cannot be caused by this commit's own
-  cancellation.
+  cancellation. In `both` mode the files effect runs before the marker append,
+  and the append is the conversation effect's commit point: a files-phase throw
+  lands no marker, so the identical request can be retried (see §7.6).
+- `outcome` summarizes the whole commit: `committed` when every requested
+  effect landed cleanly; `partial` when the conversation marker landed but some
+  files failed (`both` with non-empty `files.failed`, or a `both` commit whose
+  files effect was unavailable, `applied: false`); `not-committed` when
+  nothing landed — a `files`-only request against an unavailable store, or a
+  `both` commit whose files phase threw before the marker (the response then
+  carries only `outcome`). A `partial` commit
+  is final for the conversation effect: redoing the failed file paths needs a
+  fresh preview/commit, which finds an empty diff for the paths that landed.
 - A running turn: `files` alone returns `turn-running` immediately without
   cancelling. `conversation` and `both` cancel the turn and wait for it to
   quiesce; if it does not stop, the commit returns `turn-running` and performs
@@ -159,12 +184,19 @@ Exactly one of `seq` and `messageId`.
 - `files` requested but unavailable: not an error. The response is
   `{ "applied": false, "reason": … }` with a §3.2 availability reason, and a
   requested `conversation` effect still happens.
-- `skipped[].reason` and `failed[]`: see §3.2. `failed[].message` is the raw
-  write error and is not stable.
+- `skipped[].reason` and `failed[]`: see §3.2. Each `failed[]` entry carries a
+  stable `code` (`blob-corrupt`, `blob-missing`, `oversized`, or `io`) plus a
+  sanitized `message`; raw system error text never crosses the wire. A failed
+  entry never aborts the pass: other paths still apply.
 - Refill the composer from `preview.withdraw`; the commit response does not
   repeat it.
 - After any 4xx, do not reuse the old `headSeq`: preview again before committing
-  (`bad-request` means the request itself must be fixed first).
+  (`bad-request` means the request itself must be fixed first). The exception
+  is a transport failure where the commit may have landed: retry the identical
+  request — `conversation`/`both` reconcile (§7.4); `files`-only still needs a
+  fresh preview. The bundled client performs that identical retry once
+  automatically on timeout; only a second timeout is surfaced to the user as
+  an unknown outcome.
 
 **"Files only" consequence.** The model context still contains that turn's
 changes, so later steps can produce them again. This is the caller's explicit
@@ -172,13 +204,14 @@ choice; the engine does not compensate.
 
 ## 4. Failure codes
 
-The set is closed for v1. All seven are reachable and tested.
+The set is closed for v2. All eight are reachable and tested.
 
 | Code | HTTP | Meaning | Caller action |
 | --- | --- | --- | --- |
-| `bad-request` | 400 | Missing or conflicting `seq`/`messageId`, non-integer `seq`/`headSeq`, invalid `mode`, or the body is not JSON. | Fix the request. |
+| `bad-request` | 400 | Missing or conflicting `seq`/`messageId`, non-integer or negative `seq`/`headSeq`, invalid `mode`, or the body is not JSON. | Fix the request. |
 | `session-not-found` | 404 | No live agent is attached to `sessionId`. | Open the session. |
-| `target-missing` | 404 | The target (`seq`, or a `messageId` that resolves to none) is not a rewindable human user message (unknown, not human, or cut from the surface). | Choose another target. |
+| `target-missing` | 404 | The target (`seq`, or a `messageId` that resolves to none) is not a rewindable human user message (unknown or not human). | Choose another target. |
+| `not-on-surface` | 404 | The target exists but has been cut from the surface (compacted or rewound away). | Choose another target. |
 | `head-changed` | 409 | The session head differs from `headSeq`. | Preview again. |
 | `turn-running` | 409 | The turn is still running for this mode. | Stop the turn, then retry. |
 | `commit-in-flight` | 409 | Another commit owns this session. | Retry later. |
@@ -302,12 +335,14 @@ is a valid target: the operation withdraws the message itself.
 
 - The server stores no plan state. `headSeq` is the only binding value.
 - The order and the zero-write rule are in §3.3. A replayed conversation commit
-  reports `head-changed` (its head moved), while the same now-cut target with a
-  current head is `target-missing`.
+  whose marker covers the same target reconciles to the landed outcome (no
+  second marker; in `both` mode the files segment re-runs idempotently), while
+  the same now-cut target with a current head is `target-missing`.
 - One commit per session at a time; different sessions do not block each other.
 - `files` commits are repeatable (the target checkpoint stays authoritative; a
-  second pass finds an empty diff). `conversation` commits cannot be replayed:
-  the marker moves the head, so the second commit is `head-changed`.
+  second pass finds an empty diff). A `conversation` commit replayed with its
+  original `headSeq` reconciles to the landed outcome; only a commit that never
+  landed reports `head-changed`.
 - The workspace is not bound: external changes after preview are reconciled per
   path at commit time; the checkpoint state replaces changed content, and
   refused paths are reported as `skipped`, never as a whole-commit refusal.
@@ -318,12 +353,26 @@ This contract undoes workspace content and the model-visible surface only. Git
 commits, external services, process effects and checkpoint-store writes are not
 undone.
 
+### 7.6 Commit phases and interruption points
+
+| Phase | What happens | If interrupted |
+| --- | --- | --- |
+| PREPARE | Validate, reserve, head compare, quiesce, plan, drop pending steering | Structured failure code; no workspace or conversation write (a cancelled turn stays cancelled) |
+| FILE (`files`/`both`) | Apply the file diff | Per-path `failed[]` entries; a throw before any marker lands leaves the commit unlanded and retryable as-is |
+| COMMIT (`conversation`/`both`) | Append the rewind marker | The point of no return for the conversation effect; retries reconcile to it (§7.4) |
+| POST | Re-sync the host's filesystem-observation cache | Logged only; never flips a landed outcome |
+
+There is no server-side request deadline — every phase is local work. A client
+timeout therefore never leaves an unknown state: retry the identical request to
+reconcile (`conversation`/`both`), or re-preview (`files`). The bundled client
+does this retry automatically once (§3.3).
+
 ## 8. Invariants
 
 | # | Invariant |
 | --- | --- |
 | I1 | `preview` produces no rewind/restore effect; repeated calls are stable except for concurrent external changes. |
-| I2 | Repeating a `files` commit succeeds, appends no event and leaves the workspace unchanged (its path lists may be empty); a second `conversation` commit is `head-changed`. |
+| I2 | Repeating a `files` commit succeeds, appends no event and leaves the workspace unchanged (its path lists may be empty); a second `conversation` commit is `head-changed` — the sole exception is §7.4 reconciliation, where repeating a landed `conversation`/`both` commit with its original `headSeq` returns the landed outcome instead. |
 | I3 | A `files` commit appends no event (the log length is unchanged). |
 | I4 | A `conversation` commit does not touch the workspace (file bytes are unchanged). |
 | I5 | `head-changed` performs zero writes and zero cancellation. |

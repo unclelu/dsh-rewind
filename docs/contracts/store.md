@@ -13,37 +13,49 @@ imports outside the facade).
 
 ## Surface
 
-`new SnapshotStore(root, { maxFileBytes? })` — `root` is an absolute store
+`new SnapshotStore(root, { maxFileBytes?, fsyncCommits? })` — `root` is an absolute store
 directory chosen by the host. The store is pure TypeScript on Node built-ins;
 construction performs no I/O and cannot fail for platform reasons. A session
 whose on-disk store is newer than this build is marked unavailable at load
 (see State); every operation on it then throws `UnknownStoreVersionError`,
-while conversation rewind keeps working.
+while conversation rewind keeps working. `fsyncCommits` (default `true`)
+controls whether manifest commit points sync before rename (see the format
+doc's durability tiers); blob data writes are never synced by default.
 
 | Method | Request | Result |
 | --- | --- | --- |
-| `loadSession` | `{ id, version, messageIds }`, `{ force? }` | `{ warnings }` |
+| `loadSession` | `{ id, version, messageIds }`, `{ force?, readOnly? }` | `{ warnings }` |
 | `createCheckpoints` | `sessionId`, `sessionVersion`, `messageIds` | `{ warnings }` |
 | `captureFirstTouch` | `sessionId`, `path` | `{ recorded, warnings }` |
 | `stageFirstTouch` | `sessionId`, `path` | `{ staged, token, warnings }` |
 | `commitFirstTouch` | `sessionId`, `token` | `{ recorded, warnings }` |
 | `discardFirstTouch` | `sessionId`, `token` | — |
 | `abandonCurrent` | `sessionId` | — |
-| `preview` | `sessionId`, `messageId` | `{ files, skipped, noCheckpoint }` |
+| `preview` | `sessionId`, `messageId` | `{ files, skipped, failed, noCheckpoint }` |
 | `restoreAfter` | `sessionId`, `messageId` | `{ restored, deleted, skipped, failed, noCheckpoint }` |
-| `pruneStale` | `{ keepActiveId?, maxAgeDays, dryRun? }` | `PruneStaleReport` |
+| `pruneStale` | `{ keepActiveId?, maxAgeDays, dryRun?, signal? }` | `PruneStaleReport` |
 | `readStoreVersion` | `sessionId` | store version or `null` |
 
 Inspection helpers: `isLoaded(sessionId)` and `exists(path)`.
 `session.version` is the host's session format, an opaque number to the store.
 `maxFileBytes` is the per-file cap (`0` disables it); retention stays at 100
-manifests per session. `pruneStale` requires a finite, positive
-`maxAgeDays` and throws `RangeError` otherwise.
+manifests per session. `pruneStale` requires a positive integer
+`maxAgeDays` and throws `RangeError` otherwise. Deletion is ownership-
+gated: the store-root marker (`store-owned.json`, see the format doc) must
+not name an unreadable or newer format, and only session directories with
+a supported `meta.json` are removed — foreign directories in the root are
+left untouched. `PruneStaleReport` counts them in `skippedForeign`;
+removal failures count in `failed` and never abort the sweep; `aborted` is
+true when the caller's `signal` stopped the sweep early.
 
 ## State
 
 - `loadSession` must precede `createCheckpoints`, `captureFirstTouch`, `preview`
   and `restoreAfter`; calling those earlier is caller misuse and throws.
+- `loadSession(id, { readOnly: true })` loads without any write — no discards,
+  manifest rewrites, root-marker backfill or GC — for preview paths; a later
+  writable `loadSession` forces a full reload. Preview therefore never mutates
+  the store, even a damaged one (it loads as empty behind warnings).
 - Loading reconciles meta, discards a corrupt manifest wholesale (with its
   blobs and staging, meta stays), filters orphan checkpoints out of the
   manifest, retains the window and GCs. A store newer than this build marks
@@ -51,6 +63,23 @@ manifests per session. `pruneStale` requires a finite, positive
   `createCheckpoints`, `captureFirstTouch`, `preview` and `restoreAfter` then
   fail with the unsupported-version error, while the conversation rewind keeps
   working.
+- Load outcomes are threefold and named: **upgrade-needed** (the session meta
+  names a newer store format: no discard, no writes, `store-too-new` warning);
+  **refused** (the store-root marker is unreadable or names a newer format:
+  the whole store is neither read nor written and operations throw
+  `StoreRefusedError` — an absent marker is legacy data and loads normally);
+  and **quarantined** (structurally invalid checkpoint entries are skipped
+  and counted in a `checkpoint-quarantined` warning while the rest load; a
+  wholly unparseable manifest still discards wholesale). Quarantined
+  checkpoints' blobs are kept out of GC. Detected damage is isolated, never
+  auto-repaired.
+- `failed[]` entries are `{ path, code, message }` with a stable code
+  (`blob-corrupt` when recorded content fails hash verification,
+  `blob-missing` when the recorded version is absent or the wrong size,
+  `oversized`, otherwise `io`) and a sanitized fixed message. Raw system
+  error text (paths, `ENOENT`, …) never crosses the facade: uncoded store
+  failures surface as `StoreIoError` (code `store-io`), and
+  `StoreWarning.detail` carries only codes and non-path diagnostic values.
 - `createCheckpoints` makes the batch's last message current; `stageFirstTouch`
   stages a pre-touch preimage, `commitFirstTouch` adds it to its staged
   manifest, `discardFirstTouch` drops it, and `captureFirstTouch` stages and
