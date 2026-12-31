@@ -39,11 +39,11 @@ const pkg: {
   engines?: Record<string, string>
 } = JSON.parse(await readFile(join(root, 'package.json'), 'utf8'))
 
-/** All specifiers imported by the prebuilt host entry. */
+/** All specifiers imported by the prebuilt host entry (`from`, side-effect and dynamic `import()`, either quote style). */
 async function hostImports(): Promise<string[]> {
   const body = await readFile(join(root, pkg.main!), 'utf8')
   const specifiers: string[] = []
-  for (const match of body.matchAll(/from\s+"([^"]+)"/g)) specifiers.push(match[1]!)
+  for (const match of body.matchAll(/(?:\bfrom\s+|\bimport\s*\(?\s*)["']([^"']+)["']/g)) specifiers.push(match[1]!)
   return specifiers
 }
 
@@ -138,6 +138,36 @@ describe('package layout', () => {
         || /^(?:file|link):/u.test(specifier)
         || /^[A-Za-z]:[\\/]/u.test(specifier)
       expect(local, `devDependency ${name} must not use a machine-local path: ${specifier}`).toBe(false)
+    }
+  })
+
+  it('lists every build script in the architecture layout', async () => {
+    const architecture = await readFile(join(root, 'docs/architecture.md'), 'utf8')
+    // Only the layout block lists scripts (one per line, `scripts/<name>.mjs`);
+    // a shared-prefix line (`scripts/a.mjs / b.mjs`) names the rest bare.
+    const listed = [...new Set(architecture.split('\n')
+      .filter(line => line.startsWith('scripts/'))
+      .flatMap(line => [...line.matchAll(/([\w.-]+\.mjs)/gu)].map(match => match[1]!)))].sort()
+    const actual = (await readdir(join(root, 'scripts'))).filter(file => file.endsWith('.mjs')).sort()
+    expect(listed).toEqual(actual)
+  })
+
+  it('indexes every living doc in docs/README.md', async () => {
+    const index = await readFile(join(root, 'docs/README.md'), 'utf8')
+    const walk = async (dir: string, prefix: string): Promise<string[]> => {
+      const entries = await readdir(dir, { withFileTypes: true })
+      const files: string[] = []
+      for (const entry of entries) {
+        const rel = prefix === '' ? entry.name : `${prefix}/${entry.name}`
+        if (entry.isDirectory()) files.push(...await walk(join(dir, entry.name), rel))
+        else if (entry.name.endsWith('.md')) files.push(rel)
+      }
+      return files
+    }
+    const docs = await walk(join(root, 'docs'), '')
+    // docs/superpowers/ holds point-in-time plan archives, not living docs.
+    for (const file of docs.filter(file => file !== 'README.md' && !file.startsWith('superpowers/'))) {
+      expect(index, `docs/README.md must index ${file}`).toContain(file)
     }
   })
 
@@ -302,5 +332,112 @@ describe('package layout', () => {
       const behind = devMajor - peerMajor || devMinor - peerMinor || devPatch - peerPatch
       expect(behind, `${name} dev must not precede the peer floor`).toBeGreaterThanOrEqual(0)
     }
+  })
+})
+
+describe('dependency declaration reconciliation (T9)', () => {
+  // package.json declarations must reconcile with the real import surface of
+  // src/scripts/tests. Every difference must be an allowlist entry carrying a
+  // reason, and equality (not subset) is asserted so a stale allowlist entry
+  // fails too. Resolutions: docs/audit/remediation-design-2027-01-01.md (T9).
+  const walkFiles = async (dir: string): Promise<string[]> => {
+    const entries = await readdir(join(root, dir), { withFileTypes: true })
+    const nested = await Promise.all(entries.map(async entry => {
+      const path = `${dir}/${entry.name}`
+      return entry.isDirectory() ? walkFiles(path) : [path]
+    }))
+    return nested.flat()
+  }
+  const packageNameOf = (specifier: string): string | undefined => {
+    if (specifier.startsWith('.') || specifier.startsWith('/') || specifier.startsWith('node:')) return undefined
+    // Prose fragments captured from comments/strings are not specifiers.
+    if (/\s/u.test(specifier)) return undefined
+    const parts = specifier.split('/')
+    return specifier.startsWith('@') ? parts.slice(0, 2).join('/') : parts[0]
+  }
+  const importedPackages = async (area: string): Promise<Set<string>> => {
+    const files = (await walkFiles(area)).filter(file => /\.(?:ts|tsx|mjs)$/u.test(file))
+    const packages = new Set<string>()
+    for (const file of files) {
+      const body = await readFile(join(root, file), 'utf8')
+      for (const match of body.matchAll(/(?:from\s+|import\s+|import\()\s*['"]([^'"]+)['"]/gu)) {
+        const name = packageNameOf(match[1]!)
+        if (name !== undefined) packages.add(name)
+      }
+    }
+    return packages
+  }
+  let surfacePromise: Promise<{ src: Set<string>; all: Set<string> }> | undefined
+  const surface = (): Promise<{ src: Set<string>; all: Set<string> }> =>
+    surfacePromise ??= (async () => {
+      const src = await importedPackages('src')
+      const all = new Set(src)
+      for (const area of ['scripts', 'tests']) {
+        for (const name of await importedPackages(area)) all.add(name)
+      }
+      return { src, all }
+    })()
+
+  // Src imports outside the peer face: build-time externalization or
+  // bundling (scripts/build.mjs), with the devDep pinning the build surface.
+  const EXTERNALIZED_SRC_IMPORTS: Record<string, string> = {
+    '@deepseek-ai/dsh-agent': 'host bundle externalizes @deepseek-ai/* (build.mjs); devDep pins the type/build surface',
+    '@deepseek-ai/dsh-api-session-controller': 'host bundle externalizes @deepseek-ai/* (build.mjs); devDep pins the type/build surface',
+    '@deepseek-ai/dsh-client-ui-session': 'client bundle inlines it via devDependencies at build time (not in the client external list)',
+    react: 'client bundle externalizes react; the host page provides it',
+    'react-dom': 'client bundle externalizes react-dom; the host page provides it',
+  }
+  const UNUSED_PEERS: Record<string, string> = {
+    '@deepseek-ai/dsh-client-connection': 'peer tuple mirrors the engines.dsh admission range for hosts predating engines.dsh support; kept pending host-baseline confirmation',
+  }
+  const ALPHA_TYPE_PIN = 'alpha-line type-surface pin: imported @deepseek-ai declarations reference the 0.4.1-alpha tuple, so typecheck must resolve it'
+  const UNUSED_DEVDEPS: Record<string, string> = {
+    '@deepseek-ai/dsh-attachment': ALPHA_TYPE_PIN,
+    '@deepseek-ai/dsh-client-commands': ALPHA_TYPE_PIN,
+    '@deepseek-ai/dsh-client-connection': ALPHA_TYPE_PIN,
+    '@deepseek-ai/dsh-client-store': ALPHA_TYPE_PIN,
+    '@deepseek-ai/dsh-error': ALPHA_TYPE_PIN,
+    '@deepseek-ai/dsh-scope': ALPHA_TYPE_PIN,
+    '@deepseek-ai/dsh-typert-protocol': ALPHA_TYPE_PIN,
+    '@types/node': 'typecheck toolchain (node builtin types via tsconfig)',
+    '@types/react': 'typecheck toolchain (react/JSX types)',
+    '@types/react-dom': 'typecheck toolchain (react-dom types)',
+    typescript: 'typecheck/build toolchain binary (tsc in npm scripts)',
+    jsdom: 'vitest jsdom environment for the client DOM suites (docblock annotation in test headers)',
+    '@vitest/coverage-v8': 'test:coverage script provider (vitest --coverage baseline, T11-3)',
+  }
+  const peers = new Set(Object.keys(pkg.peerDependencies ?? {}))
+  const devs = new Set(Object.keys(pkg.devDependencies ?? {}))
+
+  it('declares every imported package', async () => {
+    const { all } = await surface()
+    const declared = new Set([...peers, ...devs])
+    expect([...all].filter(name => !declared.has(name)).sort()).toEqual([])
+  })
+
+  it('externalizes exactly the allowlisted src imports', async () => {
+    const { src } = await surface()
+    expect([...src].filter(name => !peers.has(name)).sort())
+      .toEqual(Object.keys(EXTERNALIZED_SRC_IMPORTS).sort())
+  })
+
+  it('keeps unused declarations exactly allowlisted, with reasons', async () => {
+    const { all } = await surface()
+    expect([...peers].filter(name => !all.has(name)).sort())
+      .toEqual(Object.keys(UNUSED_PEERS).sort())
+    expect([...devs].filter(name => !all.has(name)).sort())
+      .toEqual(Object.keys(UNUSED_DEVDEPS).sort())
+    for (const table of [EXTERNALIZED_SRC_IMPORTS, UNUSED_PEERS, UNUSED_DEVDEPS]) {
+      for (const reason of Object.values(table)) expect(reason.trim().length).toBeGreaterThan(0)
+    }
+  })
+
+  it('keeps screenshots.json repo-facing and complete', async () => {
+    // Resolution (T9/D5): the marketplace reads the GitHub repository, so the
+    // list stays out of the npm tarball; the list itself must cover the dir.
+    expect(pkg.files).not.toContain('screenshots.json')
+    const listed = JSON.parse(await readFile(join(root, 'screenshots.json'), 'utf8')) as string[]
+    for (const rel of listed) await exists(join(root, rel))
+    expect([...listed].sort()).toEqual((await walkFiles('assets/screenshots')).sort())
   })
 })

@@ -66,9 +66,10 @@
     "build": "node scripts/build.mjs",
     "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.client.json && tsc --noEmit -p tsconfig.client-test.json",
     "test": "vitest run",
+    "test:coverage": "vitest run --coverage",
     "verify:host": "node scripts/verify-host.mjs",
     "verify:previews": "node scripts/verify-preview-assets.mjs",
-    "check": "npm run typecheck && npm run build && npm test && node scripts/verify-host.mjs && npm pack --dry-run --ignore-scripts",
+    "check": "npm run typecheck && npm run build && node scripts/smoke.mjs && npm test && node scripts/verify-host.mjs && npm pack --dry-run --ignore-scripts",
     "prepack": "npm run build"
   },
   "publishConfig": {
@@ -182,6 +183,7 @@
     "@types/node": "^24.0.0",
     "@types/react": "~19.3.2",
     "@types/react-dom": "~19.3.0",
+    "@vitest/coverage-v8": "^4.1.12",
     "esbuild": "^0.28.2",
     "jsdom": "^30.0.1",
     "react": "^19.3.1",

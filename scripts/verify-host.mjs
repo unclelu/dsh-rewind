@@ -188,7 +188,7 @@ const check = (name, ok, detail) => {
 // 0. contract health
 {
   const { status, result } = await api('/api/dsh-rewind/v1/health', { method: 'GET' })
-  check('v1 health reports contract 1', status === 200 && result.ok === true && result.value.contract === 1, JSON.stringify(result))
+  check('v2 health reports contract 2', status === 200 && result.ok === true && result.value.contract === 2, JSON.stringify(result))
 }
 
 // 1-3. pre-step manifests, first-touch capture, preview and both-mode restore
