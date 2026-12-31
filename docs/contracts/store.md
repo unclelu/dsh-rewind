@@ -76,7 +76,7 @@ manifests per session. `pruneStale` requires a finite, positive
 - **Warnings** — `{ code, subject, detail? }` with the stable codes
   `legacy-data-ignored`, `meta-missing`, `meta-corrupt`, `store-too-new`,
   `store-format-unsupported`, `session-format-mismatch`, `checkpoint-corrupt`,
-  `gc-failed`, `probe-failed`, `no-location-pin`, `copy-failed`,
+  `probe-failed`, `no-location-pin`, `copy-failed`,
   `remove-failed`, `session-dir-link`. The store never returns localized text; the host renders it
   with `formatStoreWarning` (`src/store-warnings.ts`).
 - **Errors** — a newer store throws `UnknownStoreVersionError` with

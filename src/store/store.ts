@@ -269,11 +269,7 @@ export class SnapshotStore {
         state.order = trimmed
         state.lastTime = lastTime
         state.current = created[created.length - 1] ?? null
-        try {
-          warnings.push(...await this.gc(sessionId, state))
-        } catch (error) {
-          warnings.push(warning('gc-failed', sessionId, errorMessage(error)))
-        }
+        warnings.push(...await this.gc(sessionId, state))
         return { warnings }
       } catch (error) {
         state.order = snapshotOrder
@@ -674,11 +670,7 @@ export class SnapshotStore {
       )
     }
 
-    try {
-      warnings.push(...await this.gc(sessionId, state))
-    } catch (error) {
-      warnings.push(warning('gc-failed', sessionId, errorMessage(error)))
-    }
+    warnings.push(...await this.gc(sessionId, state))
   }
 
   /**
@@ -1010,11 +1002,7 @@ export class SnapshotStore {
       throw error
     }
     const warnings: StoreWarning[] = []
-    try {
-      warnings.push(...await this.gc(sessionId, state))
-    } catch (error) {
-      warnings.push(warning('gc-failed', sessionId, errorMessage(error)))
-    }
+    warnings.push(...await this.gc(sessionId, state))
     return { recorded: true, warnings }
   }
 
