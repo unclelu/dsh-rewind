@@ -15,7 +15,7 @@
  *                   `require` resolves them from the harness web profile's
  *                   module graph (the profile ships React 19 — ^19.3.1 declared
  *                   by @deepseek-ai/dsh-web-frontend's devDependencies in dsh
- *                   0.4.1-alpha.1; its bundle sourcemap resolves react 19.3.x).
+ *                   0.4.1-alpha.2; its bundle sourcemap resolves react 19.3.x).
  *
  * Type checking is a separate step (`npm run typecheck`, tsc --noEmit); this
  * script only transpiles (esbuild) and runs smoke checks: both outputs must
@@ -84,7 +84,7 @@ await build({
   // React (with react-dom, for the pending layer's portal) and the harness's
   // client UI primitives stay external: the web profile's frozen module table
   // (PLATFORM_MODULES) resolves these from the harness installation — React 19
-  // (^19.3.1 per @deepseek-ai/dsh-web-frontend's devDependencies in dsh 0.4.1-alpha.1) plus the
+  // (^19.3.1 per @deepseek-ai/dsh-web-frontend's devDependencies in dsh 0.4.1-alpha.2) plus the
   // shell's own primitives instance, whose styles the shell has already
   // injected. `dsh.client.external` needs no declaration for a baseline module:
   // it only lists requests BEYOND that baseline.
